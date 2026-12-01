@@ -2,10 +2,13 @@ package com.self.phonetodo.sync
 
 import com.self.phonetodo.data.RewardRepository
 import com.self.phonetodo.data.SettingsRepository
+import com.self.phonetodo.data.ThoughtRepository
 import com.self.phonetodo.data.TodoRepository
 import com.self.phonetodo.domain.RewardEngine
 import com.self.phonetodo.domain.SyncMerger
+import com.self.phonetodo.domain.ThoughtEngine
 import com.self.phonetodo.model.RewardData
+import com.self.phonetodo.model.ThoughtData
 import com.self.phonetodo.model.TodoData
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -38,6 +41,7 @@ class GithubSyncManager(
     private val todoRepository: TodoRepository,
     private val settingsRepository: SettingsRepository,
     private val rewardRepository: RewardRepository? = null,
+    private val thoughtRepository: ThoughtRepository? = null,
 ) {
     internal data class RemoteFile(
         val sha: String,
@@ -60,6 +64,7 @@ class GithubSyncManager(
     companion object {
         const val SYNC_FILE_PATH = "sync-data.json"
         const val REWARDS_SYNC_FILE_PATH = "rewards.json"
+        const val THOUGHTS_SYNC_FILE_PATH = "thoughts.json"
         private val REPO_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
         private val metaJson = Json { ignoreUnknownKeys = true }
 
@@ -207,7 +212,10 @@ class GithubSyncManager(
                 val uploadedRewards = rewardRepository?.let { rRepo ->
                     syncRewardsFile(repo, token, rRepo)
                 } ?: false
-                val uploaded = uploadedTodo || uploadedRewards
+                val uploadedThoughts = thoughtRepository?.let { tRepo ->
+                    syncThoughtsFile(repo, token, tRepo)
+                } ?: false
+                val uploaded = uploadedTodo || uploadedRewards || uploadedThoughts
 
                 val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
                 val statusMsg = if (uploaded) "同步成功 ($timeStr)" else "已是最新 ($timeStr)"
@@ -286,6 +294,45 @@ class GithubSyncManager(
             }
             val postLocal = rRepo.mergeFromSync(merged)
             if (RewardEngine.isSemanticallyEqual(postLocal, merged)) {
+                return uploadedAny
+            }
+        }
+        return uploadedAny
+    }
+
+    private fun syncThoughtsFile(
+        repo: String,
+        token: String,
+        tRepo: ThoughtRepository,
+        maxRounds: Int = 3,
+    ): Boolean {
+        var uploadedAny = false
+        for (round in 0 until maxRounds) {
+            val remoteRaw = fetchRemoteRawFile(repo, token, THOUGHTS_SYNC_FILE_PATH)
+            val remoteData = remoteRaw?.rawText?.takeIf { it.isNotBlank() }?.let {
+                runCatching { tRepo.json.decodeFromString<ThoughtData>(it) }.getOrNull()
+            }
+            val localSnapshot = tRepo.data.value
+            val merged = if (remoteData != null) {
+                ThoughtEngine.merge(localSnapshot, remoteData)
+            } else {
+                localSnapshot
+            }
+            val remoteUnchanged = (remoteData == null && merged.thoughts.isEmpty()) ||
+                (remoteData != null && ThoughtEngine.isSemanticallyEqual(merged, remoteData))
+            if (!remoteUnchanged) {
+                verifyRepoAccess(repo, token)
+                val serialized = tRepo.json.encodeToString(ThoughtData.serializer(), merged)
+                try {
+                    putRemoteFileAtPath(repo, token, THOUGHTS_SYNC_FILE_PATH, serialized, remoteRaw?.sha)
+                    uploadedAny = true
+                } catch (e: ShaConflictException) {
+                    if (round == maxRounds - 1) throw e
+                    continue
+                }
+            }
+            val postLocal = tRepo.mergeFromSync(merged)
+            if (ThoughtEngine.isSemanticallyEqual(postLocal, merged)) {
                 return uploadedAny
             }
         }

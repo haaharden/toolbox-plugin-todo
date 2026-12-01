@@ -9,7 +9,7 @@ android {
 toolboxPlugin {
   id = "todo"
   name = "待办与规划"
-  version = "1.1.0"
+  version = "1.2.0"
   entryClass = "com.self.phonetodo.TodoPlugin"
   minHostApi = 1
   githubRepo = "haaharden/toolbox-plugin-todo"

@@ -2,6 +2,7 @@ package com.self.phonetodo
 
 import com.self.phonetodo.domain.PlannerEngine
 import com.self.phonetodo.domain.RewardEngine
+import com.self.phonetodo.domain.ThoughtEngine
 import com.self.phonetodo.model.PhoneUsageMetric
 import com.self.phonetodo.model.PlanHorizonType
 import com.self.phonetodo.model.PlanMatchScope
@@ -506,6 +507,104 @@ internal fun createTodoPluginActions(plugin: TodoPlugin): List<PluginAction> = l
                     .put("id", saved.id)
                     .put("name", saved.name)
                     .put("points", saved.points)
+                    .toString(),
+            )
+        }
+    },
+
+    // ─── Topic Thoughts Actions ──────────────────────────────────────────────
+
+    object : PluginAction {
+        override val id: String = "thought_list"
+        override val title: String = "查看思考主题列表"
+        override val description: String = "列出思考栏中的所有主题、是否置顶以及摘要或完整正文。"
+        override val paramsSchemaJson: String =
+            """{"type":"object","properties":{"include_content":{"type":"boolean","description":"是否返回完整思考正文，默认 true"}}}"""
+
+        override suspend fun execute(argsJson: String): PluginActionResult {
+            val repo = plugin.requireThoughtRepository()
+            val args = runCatching { JSONObject(argsJson.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+            val includeContent = args.optBoolean("include_content", true)
+            val list = ThoughtEngine.sortThoughts(repo.data.value.activeThoughts())
+            val arr = JSONArray()
+            list.forEach { t ->
+                val obj = JSONObject()
+                    .put("id", t.id)
+                    .put("title", t.title)
+                    .put("pinned", t.pinned)
+                    .put("preview", ThoughtEngine.previewLine(t.content))
+                    .put("updated_at", t.updatedAt)
+                if (includeContent) {
+                    obj.put("content", t.content)
+                }
+                arr.put(obj)
+            }
+            return PluginActionResult(
+                ok = true,
+                summary = "当前共有 ${list.size} 个思考主题",
+                payloadJson = JSONObject()
+                    .put("total", list.size)
+                    .put("thoughts", arr)
+                    .toString(),
+            )
+        }
+    },
+
+    object : PluginAction {
+        override val id: String = "thought_save"
+        override val title: String = "记录或补充主题思考"
+        override val description: String = "新建一个思考主题，或按 ID/主题名称向已有思考追加一段内容。"
+        override val paramsSchemaJson: String =
+            """{"type":"object","properties":{"thought_id":{"type":"string","description":"可选：已有思考 ID"},"title":{"type":"string","description":"思考主题标题"},"content":{"type":"string","description":"思考正文内容"},"append":{"type":"boolean","description":"若命中已有主题，是否以日期分隔线追加到末尾，默认 false"},"pinned":{"type":"boolean","description":"是否置顶，默认保持原值或 false"}},"required":["title"]}"""
+
+        override suspend fun execute(argsJson: String): PluginActionResult {
+            val repo = plugin.requireThoughtRepository()
+            val args = runCatching { JSONObject(argsJson) }.getOrNull()
+                ?: return PluginActionResult(ok = false, summary = "参数 JSON 无效")
+            val thoughtId = args.optString("thought_id", "").trim()
+            val title = args.optString("title", "").trim()
+            val content = args.optString("content", "")
+            val append = args.optBoolean("append", false)
+            if (title.isBlank()) {
+                return PluginActionResult(ok = false, summary = "思考主题不能为空")
+            }
+
+            val active = repo.data.value.activeThoughts()
+            val existing = when {
+                thoughtId.isNotBlank() -> active.firstOrNull { it.id == thoughtId }
+                append -> active.firstOrNull { it.title.equals(title, ignoreCase = true) }
+                else -> null
+            }
+
+            val saved = if (existing == null) {
+                repo.addThought(
+                    title = title,
+                    content = content,
+                    pinned = args.optBoolean("pinned", false),
+                )
+            } else {
+                val nextContent = if (append && content.isNotBlank()) {
+                    val (withDivider, _) = ThoughtEngine.insertDateDivider(existing.content)
+                    withDivider + content.trimEnd()
+                } else {
+                    content
+                }
+                val nextPinned = if (args.has("pinned")) args.optBoolean("pinned") else existing.pinned
+                repo.updateThought(
+                    thoughtId = existing.id,
+                    title = title,
+                    content = nextContent,
+                    pinned = nextPinned,
+                )
+            } ?: return PluginActionResult(ok = false, summary = "保存思考失败")
+
+            return PluginActionResult(
+                ok = true,
+                summary = if (existing == null) "已新建思考「${saved.title}」" else "已更新思考「${saved.title}」",
+                payloadJson = JSONObject()
+                    .put("id", saved.id)
+                    .put("title", saved.title)
+                    .put("pinned", saved.pinned)
                     .toString(),
             )
         }

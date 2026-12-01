@@ -1,5 +1,6 @@
 package com.self.phonetodo
 
+import com.self.phonetodo.domain.JournalEngine
 import com.self.phonetodo.domain.PlannerEngine
 import com.self.phonetodo.domain.RewardEngine
 import com.self.phonetodo.domain.ThoughtEngine
@@ -605,6 +606,98 @@ internal fun createTodoPluginActions(plugin: TodoPlugin): List<PluginAction> = l
                     .put("id", saved.id)
                     .put("title", saved.title)
                     .put("pinned", saved.pinned)
+                    .toString(),
+            )
+        }
+    },
+
+    // ─── Journal / Self-Reflection Actions ───────────────────────────────────
+
+    object : PluginAction {
+        override val id: String = "journal_list"
+        override val title: String = "查看日记与自我总结"
+        override val description: String = "按时间倒序列出最近的日记记录（含日期、状态标签、标题与正文），便于回顾或分析近期状态。"
+        override val paramsSchemaJson: String =
+            """{"type":"object","properties":{"limit":{"type":"integer","description":"最多返回条数，默认 20"},"include_content":{"type":"boolean","description":"是否返回完整正文，默认 true"}}}"""
+
+        override suspend fun execute(argsJson: String): PluginActionResult {
+            val repo = plugin.requireJournalRepository()
+            val args = runCatching { JSONObject(argsJson.ifBlank { "{}" }) }.getOrDefault(JSONObject())
+            val limit = args.optInt("limit", 20).coerceIn(1, 100)
+            val includeContent = args.optBoolean("include_content", true)
+            val list = JournalEngine.sortEntries(repo.data.value.activeEntries()).take(limit)
+            val arr = JSONArray()
+            list.forEach { entry ->
+                val obj = JSONObject()
+                    .put("id", entry.id)
+                    .put("date", entry.dateKey)
+                    .put("title", entry.title)
+                    .put("mood", entry.mood?.label ?: "")
+                    .put("preview", JournalEngine.previewText(entry.content))
+                if (includeContent) {
+                    obj.put("content", entry.content)
+                }
+                arr.put(obj)
+            }
+            return PluginActionResult(
+                ok = true,
+                summary = "共找到 ${list.size} 篇日记记录",
+                payloadJson = JSONObject()
+                    .put("total", list.size)
+                    .put("entries", arr)
+                    .toString(),
+            )
+        }
+    },
+
+    object : PluginAction {
+        override val id: String = "journal_save"
+        override val title: String = "记录日记或自我总结"
+        override val description: String = "新建一篇指定日期（默认今天）的日记或自我总结，支持可选状态标签（充实/平静/开心/疲惫/迷茫）与标题。"
+        override val paramsSchemaJson: String =
+            """{"type":"object","properties":{"entry_id":{"type":"string","description":"可选：要更新的日记 ID"},"date":{"type":"string","description":"可选：日期 YYYY-MM-DD，默认今天"},"title":{"type":"string","description":"可选：一句话标题"},"content":{"type":"string","description":"日记正文内容"},"mood":{"type":"string","description":"可选状态标签：充实 / 平静 / 开心 / 疲惫 / 迷茫"}},"required":["content"]}"""
+
+        override suspend fun execute(argsJson: String): PluginActionResult {
+            val repo = plugin.requireJournalRepository()
+            val args = runCatching { JSONObject(argsJson) }.getOrNull()
+                ?: return PluginActionResult(ok = false, summary = "参数 JSON 无效")
+            val entryId = args.optString("entry_id", "").trim()
+            val todayKey = PlannerEngine.todayDayKey()
+            val dateKey = JournalEngine.normalizeDateKey(args.optString("date", todayKey), todayKey)
+            val title = args.optString("title", "").trim()
+            val content = args.optString("content", "")
+            val mood = JournalEngine.parseMood(args.optString("mood", ""))
+            if (title.isBlank() && content.isBlank()) {
+                return PluginActionResult(ok = false, summary = "日记内容不能为空")
+            }
+
+            val existing = entryId.takeIf { it.isNotBlank() }?.let { id ->
+                repo.data.value.activeEntries().firstOrNull { it.id == id }
+            }
+            val saved = if (existing == null) {
+                repo.addEntry(
+                    dateKey = dateKey,
+                    title = title,
+                    content = content,
+                    mood = mood,
+                )
+            } else {
+                repo.updateEntry(
+                    entryId = existing.id,
+                    dateKey = if (args.has("date")) dateKey else existing.dateKey,
+                    title = if (args.has("title")) title else existing.title,
+                    content = content,
+                    mood = if (args.has("mood")) mood else existing.mood,
+                )
+            } ?: return PluginActionResult(ok = false, summary = "保存日记失败")
+
+            return PluginActionResult(
+                ok = true,
+                summary = if (existing == null) "已记录 ${saved.dateKey} 日记" else "已更新 ${saved.dateKey} 日记",
+                payloadJson = JSONObject()
+                    .put("id", saved.id)
+                    .put("date", saved.dateKey)
+                    .put("mood", saved.mood?.label ?: "")
                     .toString(),
             )
         }

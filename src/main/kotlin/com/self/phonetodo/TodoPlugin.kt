@@ -81,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.self.phonetodo.data.JournalRepository
 import com.self.phonetodo.data.RewardRepository
 import com.self.phonetodo.data.SettingsRepository
 import com.self.phonetodo.data.ThoughtRepository
@@ -88,6 +89,7 @@ import com.self.phonetodo.data.TodoRepository
 import com.self.phonetodo.data.UsageRepository
 import com.self.phonetodo.domain.PlannerEngine
 import com.self.phonetodo.domain.ReminderCalculator
+import com.self.phonetodo.model.JournalEntry
 import com.self.phonetodo.model.PhoneTodoComponentNames
 import com.self.phonetodo.model.PhoneTodoRuntimeHost
 import com.self.phonetodo.model.Plan
@@ -112,6 +114,7 @@ import com.self.phonetodo.ui.components.TodoHaptics
 import com.self.phonetodo.ui.components.TodoMotion
 import com.self.phonetodo.ui.components.applePress
 import com.self.phonetodo.ui.importer.ImportScreen
+import com.self.phonetodo.ui.journal.JournalEditorSheet
 import com.self.phonetodo.ui.plan.PlanEditorSheet
 import com.self.phonetodo.ui.plan.PlanScreen
 import com.self.phonetodo.ui.reward.RewardLedgerScreen
@@ -123,7 +126,7 @@ import com.self.phonetodo.ui.settings.SettingsUiState
 import com.self.phonetodo.ui.stats.StatsScreen
 import com.self.phonetodo.ui.theme.PhoneToDoTheme
 import com.self.phonetodo.ui.thought.ThoughtEditorSheet
-import com.self.phonetodo.ui.thought.ThoughtScreen
+import com.self.phonetodo.ui.thought.ThoughtJournalHubScreen
 import com.self.phonetodo.ui.todo.HabitManagerScreen
 import com.self.phonetodo.ui.todo.QuickPlanDialog
 import com.self.phonetodo.ui.todo.TodoEditorSheet
@@ -178,7 +181,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
     override val id: String = PLUGIN_ID
     override val displayName: String = "待办与规划"
     override val shortLabel: String = "待办"
-    override val subtitle: String = "待办、规划、思考与积分"
+    override val subtitle: String = "待办、规划、思考日记与积分"
     override val icon = Icons.Rounded.CheckCircleOutline
     override val accentColor: Color = Color(0xFF2EA88D)
     override val versionName: String = BuildConfig.PLUGIN_VERSION
@@ -210,6 +213,15 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
             extras = mapOf(
                 "toolbox_plugin" to PLUGIN_ID,
                 PhoneTodoComponentNames.EXTRA_OPEN_TAB to "thoughts",
+            ),
+        ),
+        PluginShortcut(
+            id = "open_todo_journals",
+            shortLabel = "我的日记",
+            longLabel = "写日记与阶段复盘",
+            extras = mapOf(
+                "toolbox_plugin" to PLUGIN_ID,
+                PhoneTodoComponentNames.EXTRA_OPEN_TAB to "journals",
             ),
         ),
         PluginShortcut(
@@ -247,6 +259,8 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         private set
     lateinit var thoughtRepository: ThoughtRepository
         private set
+    lateinit var journalRepository: JournalRepository
+        private set
     lateinit var usageRepository: UsageRepository
         private set
     lateinit var reminderScheduler: ReminderScheduler
@@ -260,6 +274,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
 
     private var hasOverlayPermState by mutableStateOf(false)
     private var requestedTabState by mutableStateOf<MainTab?>(null)
+    private var requestedThoughtSubPageState by mutableStateOf<Int?>(null)
     private var requestedOpenStatsState by mutableStateOf(false)
     private var requestedTodoIdState by mutableStateOf<String?>(null)
     private var resumeTickState by mutableIntStateOf(0)
@@ -280,6 +295,12 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         val app = appRef ?: error("TodoPlugin has no Application bound")
         onActivate(app)
         return thoughtRepository
+    }
+
+    internal fun requireJournalRepository(): JournalRepository {
+        val app = appRef ?: error("TodoPlugin has no Application bound")
+        onActivate(app)
+        return journalRepository
     }
 
     internal fun requireUsageRepository(): UsageRepository {
@@ -338,6 +359,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         todoRepository = TodoRepository(app)
         rewardRepository = RewardRepository(app)
         thoughtRepository = ThoughtRepository(app)
+        journalRepository = JournalRepository(app)
         usageRepository = UsageRepository(app)
         reminderScheduler = ReminderScheduler(app, todoRepository)
         unlockBannerController = UnlockBannerController(
@@ -350,6 +372,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
             settingsRepository = settingsRepository,
             rewardRepository = rewardRepository,
             thoughtRepository = thoughtRepository,
+            journalRepository = journalRepository,
         )
 
         todoRepository.onDataMutated = { data, triggerSync ->
@@ -365,6 +388,11 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
             }
         }
         thoughtRepository.onDataMutated = { _, triggerSync ->
+            if (triggerSync && settingsRepository.settings.value.githubSyncEnabled) {
+                scheduleDebouncedSync()
+            }
+        }
+        journalRepository.onDataMutated = { _, triggerSync ->
             if (triggerSync && settingsRepository.settings.value.githubSyncEnabled) {
                 scheduleDebouncedSync()
             }
@@ -429,6 +457,12 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
             }
             "thoughts" -> {
                 requestedTabState = MainTab.THOUGHTS
+                requestedThoughtSubPageState = 0
+                matched = true
+            }
+            "journals", "diary" -> {
+                requestedTabState = MainTab.THOUGHTS
+                requestedThoughtSubPageState = 1
                 matched = true
             }
             "rewards", "memos" -> {
@@ -631,6 +665,8 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
                 resumeTick = resumeTickState,
                 requestedTab = requestedTabState,
                 onRequestedTabConsumed = { requestedTabState = null },
+                requestedThoughtSubPage = requestedThoughtSubPageState,
+                onRequestedThoughtSubPageConsumed = { requestedThoughtSubPageState = null },
                 requestedOpenStats = requestedOpenStatsState,
                 onRequestedOpenStatsConsumed = { requestedOpenStatsState = false },
                 requestedTodoId = requestedTodoIdState,
@@ -655,6 +691,8 @@ private fun TodoPluginRoot(
     resumeTick: Int,
     requestedTab: MainTab?,
     onRequestedTabConsumed: () -> Unit,
+    requestedThoughtSubPage: Int?,
+    onRequestedThoughtSubPageConsumed: () -> Unit,
     requestedOpenStats: Boolean,
     onRequestedOpenStatsConsumed: () -> Unit,
     requestedTodoId: String?,
@@ -663,6 +701,7 @@ private fun TodoPluginRoot(
     val todoData by plugin.todoRepository.data.collectAsState()
     val rewardData by plugin.rewardRepository.data.collectAsState()
     val thoughtData by plugin.thoughtRepository.data.collectAsState()
+    val journalData by plugin.journalRepository.data.collectAsState()
     val recoveryNotice by plugin.todoRepository.recoveryNotice.collectAsState()
     val usageOverview by plugin.usageRepository.overview.collectAsState()
     val settings by plugin.settingsRepository.settings.collectAsState()
@@ -693,6 +732,10 @@ private fun TodoPluginRoot(
 
     var showThoughtEditor by remember { mutableStateOf(false) }
     var editingThought by remember { mutableStateOf<Thought?>(null) }
+
+    var showJournalEditor by remember { mutableStateOf(false) }
+    var editingJournal by remember { mutableStateOf<JournalEntry?>(null) }
+    var activeThoughtSubPage by remember { mutableIntStateOf(0) }
 
     var isAllTodoView by remember { mutableStateOf(false) }
     var activeViewedDay by remember { mutableStateOf(PlannerEngine.todayDayKey()) }
@@ -885,7 +928,7 @@ private fun TodoPluginRoot(
         }
     }
 
-    BackHandler(enabled = overlayPage == OverlayPage.NONE && !showTodoEditor && !showPlanEditor && !showThoughtEditor && currentTab != MainTab.TODOS) {
+    BackHandler(enabled = overlayPage == OverlayPage.NONE && !showTodoEditor && !showPlanEditor && !showThoughtEditor && !showJournalEditor && currentTab != MainTab.TODOS) {
         currentTab = MainTab.TODOS
     }
 
@@ -908,6 +951,7 @@ private fun TodoPluginRoot(
     val activePlans = remember(todoData) { todoData.activePlans() }
     val activePlanCount = remember(activePlans) { activePlans.count { it.parentId == null && !it.isCompleted() } }
     val activeThoughts = remember(thoughtData) { thoughtData.activeThoughts() }
+    val activeJournals = remember(journalData) { journalData.activeEntries() }
     val allPendingCount = remember(todoData) { todoData.activeTodos().count { !it.done && it.parentId == null } }
     val rewardBalance = remember(rewardData) { rewardData.availableBalance() }
     val rewardTodayEarned = remember(rewardData, todayKey) { rewardData.todayEarned(todayKey) }
@@ -971,11 +1015,19 @@ private fun TodoPluginRoot(
                             false,
                         )
 
-                        MainTab.THOUGHTS -> Triple(
-                            "思考",
-                            if (activeThoughts.isNotEmpty()) "${activeThoughts.size} 个主题" else "",
-                            false,
-                        )
+                        MainTab.THOUGHTS -> if (activeThoughtSubPage == 1) {
+                            Triple(
+                                "日记",
+                                if (activeJournals.isNotEmpty()) "${activeJournals.size} 篇" else "",
+                                false,
+                            )
+                        } else {
+                            Triple(
+                                "思考",
+                                if (activeThoughts.isNotEmpty()) "${activeThoughts.size} 个主题" else "",
+                                false,
+                            )
+                        }
 
                         MainTab.REWARDS -> Triple(
                             "积分",
@@ -1022,7 +1074,7 @@ private fun TodoPluginRoot(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                } else if (currentTab == MainTab.THOUGHTS && activeThoughts.isNotEmpty()) {
+                } else if (currentTab == MainTab.THOUGHTS && activeThoughtSubPage == 0 && activeThoughts.isNotEmpty()) {
                     IconButton(
                         onClick = {
                             TodoHaptics.tick(view)
@@ -1038,6 +1090,25 @@ private fun TodoPluginRoot(
                         Icon(
                             imageVector = if (settings.thoughtsExpandByDefault) Icons.Rounded.UnfoldLess else Icons.Rounded.UnfoldMore,
                             contentDescription = if (settings.thoughtsExpandByDefault) "思考默认折叠" else "思考默认展开",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else if (currentTab == MainTab.THOUGHTS && activeThoughtSubPage == 1 && activeJournals.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            TodoHaptics.tick(view)
+                            val next = !settings.journalsExpandByDefault
+                            plugin.settingsRepository.update { it.copy(journalsExpandByDefault = next) }
+                            Toast.makeText(
+                                activity,
+                                if (next) "日记默认展开" else "日记默认折叠",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                    ) {
+                        Icon(
+                            imageVector = if (settings.journalsExpandByDefault) Icons.Rounded.UnfoldLess else Icons.Rounded.UnfoldMore,
+                            contentDescription = if (settings.journalsExpandByDefault) "日记默认折叠" else "日记默认展开",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -1092,7 +1163,7 @@ private fun TodoPluginRoot(
                         nowMillis = nowMillis,
                         hasOverlayPermission = hasOverlayPermission,
                         isMonitorRunning = isMonitorRunning,
-                        isTopScreen = overlayPage == OverlayPage.NONE && !showTodoEditor && !showPlanEditor && !showThoughtEditor && reschedulingTodo == null,
+                        isTopScreen = overlayPage == OverlayPage.NONE && !showTodoEditor && !showPlanEditor && !showThoughtEditor && !showJournalEditor && reschedulingTodo == null,
                         selectedCategoryFilter = selectedCategoryFilter,
                         onSelectCategoryFilter = { selectedCategoryFilter = it },
                         onTodoContextChanged = { allView, viewedDay, isToday ->
@@ -1159,20 +1230,36 @@ private fun TodoPluginRoot(
                         },
                     )
 
-                    MainTab.THOUGHTS -> ThoughtScreen(
+                    MainTab.THOUGHTS -> ThoughtJournalHubScreen(
                         thoughts = activeThoughts,
+                        journals = activeJournals,
+                        todayKey = todayKey,
                         nowMillis = nowMillis,
-                        expandByDefault = settings.thoughtsExpandByDefault,
+                        isTopScreen = overlayPage == OverlayPage.NONE && !showTodoEditor && !showPlanEditor && !showThoughtEditor && !showJournalEditor && reschedulingTodo == null,
+                        initialPage = activeThoughtSubPage,
+                        requestedSubPage = requestedThoughtSubPage,
+                        onRequestedSubPageConsumed = onRequestedThoughtSubPageConsumed,
+                        onPageChanged = { activeThoughtSubPage = it },
+                        thoughtsExpandByDefault = settings.thoughtsExpandByDefault,
+                        journalsExpandByDefault = settings.journalsExpandByDefault,
                         onEditThought = { thought ->
                             editingThought = thought
                             showThoughtEditor = true
                         },
-                        onTogglePin = { thought ->
+                        onTogglePinThought = { thought ->
                             plugin.thoughtRepository.togglePinned(thought.id)
                         },
-                        onCreateNew = {
+                        onCreateThought = {
                             editingThought = null
                             showThoughtEditor = true
+                        },
+                        onEditJournal = { entry ->
+                            editingJournal = entry
+                            showJournalEditor = true
+                        },
+                        onCreateJournal = {
+                            editingJournal = null
+                            showJournalEditor = true
                         },
                     )
 
@@ -1279,8 +1366,13 @@ private fun TodoPluginRoot(
                                         showPlanEditor = true
                                     }
                                     MainTab.THOUGHTS -> {
-                                        editingThought = null
-                                        showThoughtEditor = true
+                                        if (activeThoughtSubPage == 1) {
+                                            editingJournal = null
+                                            showJournalEditor = true
+                                        } else {
+                                            editingThought = null
+                                            showThoughtEditor = true
+                                        }
                                     }
                                     else -> {
                                         editingTodo = null
@@ -1296,7 +1388,7 @@ private fun TodoPluginRoot(
                             Icons.Rounded.Add,
                             contentDescription = when (currentTab) {
                                 MainTab.PLANS -> "新建规划"
-                                MainTab.THOUGHTS -> "新建思考"
+                                MainTab.THOUGHTS -> if (activeThoughtSubPage == 1) "写日记" else "新建思考"
                                 else -> "新建待办"
                             },
                             modifier = Modifier.size(24.dp),
@@ -1470,7 +1562,7 @@ private fun TodoPluginRoot(
 
         // Undo / Action Banner (rendered above main content and overlays)
         AnimatedVisibility(
-            visible = actionBanner != null && !showTodoEditor && !showPlanEditor && !showThoughtEditor,
+            visible = actionBanner != null && !showTodoEditor && !showPlanEditor && !showThoughtEditor && !showJournalEditor,
             enter = fadeIn() + slideInVertically { it / 2 },
             exit = fadeOut() + slideOutVertically { it / 2 },
             modifier = Modifier
@@ -1772,6 +1864,61 @@ private fun TodoPluginRoot(
                     if (closeSheet) {
                         showThoughtEditor = false
                         editingThought = null
+                    }
+                    if (autoSaved) {
+                        Toast.makeText(activity, "已自动保存", Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
+        }
+
+        if (showJournalEditor) {
+            val liveJournal = editingJournal?.let { ej ->
+                journalData.activeEntries().firstOrNull { it.id == ej.id } ?: ej
+            }
+            JournalEditorSheet(
+                editingEntry = liveJournal,
+                todayKey = todayKey,
+                onDelete = liveJournal?.let { target ->
+                    {
+                        val deleted = plugin.journalRepository.deleteEntry(target.id)
+                        showJournalEditor = false
+                        editingJournal = null
+                        if (deleted != null) {
+                            val label = deleted.title.ifBlank { deleted.dateKey }.take(14)
+                            actionBanner = ActionBannerState(
+                                id = System.nanoTime(),
+                                message = "已删除日记「$label」",
+                                actionLabel = "撤销",
+                                onAction = { plugin.journalRepository.restoreEntry(deleted) },
+                            )
+                        }
+                    }
+                },
+                onDismiss = {
+                    showJournalEditor = false
+                    editingJournal = null
+                },
+                onSave = { dateKey, title, content, mood, autoSaved, closeSheet ->
+                    if (liveJournal == null) {
+                        plugin.journalRepository.addEntry(
+                            dateKey = dateKey,
+                            title = title,
+                            content = content,
+                            mood = mood,
+                        )
+                    } else {
+                        plugin.journalRepository.updateEntry(
+                            entryId = liveJournal.id,
+                            dateKey = dateKey,
+                            title = title,
+                            content = content,
+                            mood = mood,
+                        )
+                    }
+                    if (closeSheet) {
+                        showJournalEditor = false
+                        editingJournal = null
                     }
                     if (autoSaved) {
                         Toast.makeText(activity, "已自动保存", Toast.LENGTH_SHORT).show()

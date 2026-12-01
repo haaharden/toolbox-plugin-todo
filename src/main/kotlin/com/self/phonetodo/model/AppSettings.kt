@@ -18,6 +18,7 @@ data class AppSettings(
     val showDone: Boolean = false,
     val plansExpandSubplansByDefault: Boolean = false,
     val thoughtsExpandByDefault: Boolean = false,
+    val journalsExpandByDefault: Boolean = false,
     // Persistent foreground service
     val keepAliveServiceEnabled: Boolean = true,
     // Top unlock banner settings (default cooldown 0s so every unlock triggers reliably)

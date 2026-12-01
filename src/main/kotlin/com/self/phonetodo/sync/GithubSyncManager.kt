@@ -1,12 +1,15 @@
 package com.self.phonetodo.sync
 
+import com.self.phonetodo.data.JournalRepository
 import com.self.phonetodo.data.RewardRepository
 import com.self.phonetodo.data.SettingsRepository
 import com.self.phonetodo.data.ThoughtRepository
 import com.self.phonetodo.data.TodoRepository
+import com.self.phonetodo.domain.JournalEngine
 import com.self.phonetodo.domain.RewardEngine
 import com.self.phonetodo.domain.SyncMerger
 import com.self.phonetodo.domain.ThoughtEngine
+import com.self.phonetodo.model.JournalData
 import com.self.phonetodo.model.RewardData
 import com.self.phonetodo.model.ThoughtData
 import com.self.phonetodo.model.TodoData
@@ -42,6 +45,7 @@ class GithubSyncManager(
     private val settingsRepository: SettingsRepository,
     private val rewardRepository: RewardRepository? = null,
     private val thoughtRepository: ThoughtRepository? = null,
+    private val journalRepository: JournalRepository? = null,
 ) {
     internal data class RemoteFile(
         val sha: String,
@@ -65,6 +69,7 @@ class GithubSyncManager(
         const val SYNC_FILE_PATH = "sync-data.json"
         const val REWARDS_SYNC_FILE_PATH = "rewards.json"
         const val THOUGHTS_SYNC_FILE_PATH = "thoughts.json"
+        const val JOURNALS_SYNC_FILE_PATH = "journals.json"
         private val REPO_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
         private val metaJson = Json { ignoreUnknownKeys = true }
 
@@ -215,7 +220,10 @@ class GithubSyncManager(
                 val uploadedThoughts = thoughtRepository?.let { tRepo ->
                     syncThoughtsFile(repo, token, tRepo)
                 } ?: false
-                val uploaded = uploadedTodo || uploadedRewards || uploadedThoughts
+                val uploadedJournals = journalRepository?.let { jRepo ->
+                    syncJournalsFile(repo, token, jRepo)
+                } ?: false
+                val uploaded = uploadedTodo || uploadedRewards || uploadedThoughts || uploadedJournals
 
                 val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
                 val statusMsg = if (uploaded) "同步成功 ($timeStr)" else "已是最新 ($timeStr)"
@@ -333,6 +341,45 @@ class GithubSyncManager(
             }
             val postLocal = tRepo.mergeFromSync(merged)
             if (ThoughtEngine.isSemanticallyEqual(postLocal, merged)) {
+                return uploadedAny
+            }
+        }
+        return uploadedAny
+    }
+
+    private fun syncJournalsFile(
+        repo: String,
+        token: String,
+        jRepo: JournalRepository,
+        maxRounds: Int = 3,
+    ): Boolean {
+        var uploadedAny = false
+        for (round in 0 until maxRounds) {
+            val remoteRaw = fetchRemoteRawFile(repo, token, JOURNALS_SYNC_FILE_PATH)
+            val remoteData = remoteRaw?.rawText?.takeIf { it.isNotBlank() }?.let {
+                runCatching { jRepo.json.decodeFromString<JournalData>(it) }.getOrNull()
+            }
+            val localSnapshot = jRepo.data.value
+            val merged = if (remoteData != null) {
+                JournalEngine.merge(localSnapshot, remoteData)
+            } else {
+                localSnapshot
+            }
+            val remoteUnchanged = (remoteData == null && merged.entries.isEmpty()) ||
+                (remoteData != null && JournalEngine.isSemanticallyEqual(merged, remoteData))
+            if (!remoteUnchanged) {
+                verifyRepoAccess(repo, token)
+                val serialized = jRepo.json.encodeToString(JournalData.serializer(), merged)
+                try {
+                    putRemoteFileAtPath(repo, token, JOURNALS_SYNC_FILE_PATH, serialized, remoteRaw?.sha)
+                    uploadedAny = true
+                } catch (e: ShaConflictException) {
+                    if (round == maxRounds - 1) throw e
+                    continue
+                }
+            }
+            val postLocal = jRepo.mergeFromSync(merged)
+            if (JournalEngine.isSemanticallyEqual(postLocal, merged)) {
                 return uploadedAny
             }
         }

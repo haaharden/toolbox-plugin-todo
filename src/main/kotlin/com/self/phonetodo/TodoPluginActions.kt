@@ -1,9 +1,15 @@
 package com.self.phonetodo
 
 import com.self.phonetodo.domain.PlannerEngine
+import com.self.phonetodo.domain.RewardEngine
+import com.self.phonetodo.model.PhoneUsageMetric
 import com.self.phonetodo.model.PlanHorizonType
+import com.self.phonetodo.model.PlanMatchScope
 import com.self.phonetodo.model.PlanScope
 import com.self.phonetodo.model.PlanStatus
+import com.self.phonetodo.model.RewardRule
+import com.self.phonetodo.model.RewardTriggerKind
+import com.self.phonetodo.model.TodoMatchScope
 import com.self.toolbox.pluginapi.PluginAction
 import com.self.toolbox.pluginapi.PluginActionResult
 import org.json.JSONArray
@@ -11,40 +17,34 @@ import org.json.JSONObject
 
 /**
  * Zero-coupling [PluginAction] capabilities published by [TodoPlugin] onto `PluginActionBus`.
- * Any other plugin (such as an AI assistant) can discover and invoke these actions without
- * importing `:plugin-todo`.
+ * Any other plugin (such as Zai AI) can discover and invoke these actions without importing `:plugins:todo`.
  */
 internal fun createTodoPluginActions(plugin: TodoPlugin): List<PluginAction> = listOf(
     object : PluginAction {
         override val id: String = "todo_list_today"
-        override val title: String = "查看今日待办与规划概览"
-        override val description: String = "获取今天的未完成待办、进行中的个人规划、每日习惯打卡进度与未收纳碎碎念条数。"
+        override val title: String = "查看今日待办、规划与积分概览"
+        override val description: String = "获取今天的未完成待办、进行中的个人规划、每日习惯打卡进度、手机使用统计与当前积分状态。"
         override val paramsSchemaJson: String = """{"type":"object","properties":{"include_done":{"type":"boolean","description":"是否包含今日已完成待办，默认 false"}}}"""
 
         override suspend fun execute(argsJson: String): PluginActionResult {
             val repo = plugin.requireTodoRepository()
-            val settings = plugin.requireSettingsRepository().settings.value
+            val rewardRepo = plugin.requireRewardRepository()
+            val usageOverview = plugin.requireUsageRepository().refresh()
             val args = runCatching { JSONObject(argsJson.ifBlank { "{}" }) }.getOrDefault(JSONObject())
             val includeDone = args.optBoolean("include_done", false)
             val nowMs = System.currentTimeMillis()
             val todayKey = PlannerEngine.todayDayKey(nowMs)
             val data = repo.data.value
+            val rewardData = rewardRepo.data.value
             val activePlans = data.activePlans().filter { it.status == PlanStatus.ACTIVE }
             val planTitleById = data.activePlans().associate { it.id to it.title }
             val todayTodos = data.activeTodos()
                 .filter { it.parentId == null && PlannerEngine.matchesDayView(it, todayKey, nowMs) }
                 .filter { includeDone || !it.done }
-            val activeMemos = data.activeMemos()
-            val tidy = PlannerEngine.evaluateMemoTidy(
-                activeMemos = activeMemos,
-                memoLastTidiedAt = data.memoLastTidiedAt,
-                enabled = settings.memoTidyEnabled,
-                threshold = settings.memoTidyThreshold,
-                maxDays = settings.memoTidyMaxDays,
-                lastRemindedDay = settings.memoLastRemindedDay,
-                nowMs = nowMs,
-            )
             val habitsSummary = PlannerEngine.habitDaySummary(data.activeHabits(), todayKey)
+            val balance = rewardData.availableBalance()
+            val todayEarned = rewardData.todayEarned(todayKey)
+            val screenMinutes = (usageOverview.todayScreenMillis / 60_000L).toInt()
 
             val todosArr = JSONArray()
             todayTodos.forEach { t ->
@@ -79,8 +79,10 @@ internal fun createTodoPluginActions(plugin: TodoPlugin): List<PluginAction> = l
                 .put("active_plans", plansArr)
                 .put("habits_done", habitsSummary.completedCount)
                 .put("habits_total", habitsSummary.totalCount)
-                .put("active_memos_count", activeMemos.size)
-                .put("memos_need_tidy", tidy.needsTidy)
+                .put("reward_balance", balance)
+                .put("reward_today_earned", todayEarned)
+                .put("today_unlocks", usageOverview.todayUnlocks)
+                .put("today_screen_minutes", screenMinutes)
 
             val summary = buildString {
                 append("今日（$todayKey）有 ${todayTodos.count { !it.done }} 项未完成待办")
@@ -90,8 +92,7 @@ internal fun createTodoPluginActions(plugin: TodoPlugin): List<PluginAction> = l
                 if (habitsSummary.totalCount > 0) {
                     append("，习惯已完成 ${habitsSummary.completedCount}/${habitsSummary.totalCount}")
                 }
-                append("，未收纳碎碎念 ${activeMemos.size} 条")
-                if (tidy.needsTidy) append("（已触发收纳提醒）")
+                append("；当前可用积分 $balance（今日 +$todayEarned），今日解锁 ${usageOverview.todayUnlocks} 次 / 屏幕 ${screenMinutes} 分钟")
             }
             return PluginActionResult(ok = true, summary = summary, payloadJson = payload.toString())
         }
@@ -170,12 +171,13 @@ internal fun createTodoPluginActions(plugin: TodoPlugin): List<PluginAction> = l
     object : PluginAction {
         override val id: String = "todo_complete_task"
         override val title: String = "完成待办"
-        override val description: String = "根据待办 ID 或标题关键词将一条未完成待办标记为已完成。"
+        override val description: String = "根据待办 ID 或标题关键词将一条未完成待办标记为已完成，并自动按积分规则加分。"
         override val paramsSchemaJson: String =
             """{"type":"object","properties":{"todo_id":{"type":"string","description":"待办 ID（可选）"},"keyword":{"type":"string","description":"待办标题关键词（当未提供 todo_id 时用于匹配）"}}}"""
 
         override suspend fun execute(argsJson: String): PluginActionResult {
             val repo = plugin.requireTodoRepository()
+            val rewardRepo = plugin.requireRewardRepository()
             val args = runCatching { JSONObject(argsJson) }.getOrNull()
                 ?: return PluginActionResult(ok = false, summary = "参数 JSON 无效")
             val todoId = args.optString("todo_id", "").trim()
@@ -188,10 +190,17 @@ internal fun createTodoPluginActions(plugin: TodoPlugin): List<PluginAction> = l
             } ?: return PluginActionResult(ok = false, summary = "未找到匹配的未完成待办")
 
             repo.toggleTodoDone(target.id)
+            val todayKey = PlannerEngine.todayDayKey()
+            val award = rewardRepo.awardForTodoCompleted(target, todayKey)
+            val ptsSuffix = if (award.awarded) "，获得 +${award.totalPoints} 积分" else ""
             return PluginActionResult(
                 ok = true,
-                summary = "已完成待办「${target.text}」",
-                payloadJson = JSONObject().put("id", target.id).put("text", target.text).toString(),
+                summary = "已完成待办「${target.text}」$ptsSuffix",
+                payloadJson = JSONObject()
+                    .put("id", target.id)
+                    .put("text", target.text)
+                    .put("points_awarded", award.totalPoints)
+                    .toString(),
             )
         }
     },
@@ -285,58 +294,218 @@ internal fun createTodoPluginActions(plugin: TodoPlugin): List<PluginAction> = l
         }
     },
 
+    // ─── ADHD Reward / Points Actions ────────────────────────────────────────
+
     object : PluginAction {
-        override val id: String = "todo_add_memo"
-        override val title: String = "记录碎碎念"
-        override val description: String = "快速记录一条碎碎念（想法、备忘、灵感），不占用待办和规划列表。"
-        override val paramsSchemaJson: String =
-            """{"type":"object","properties":{"text":{"type":"string","description":"碎碎念内容"}},"required":["text"]}"""
+        override val id: String = "reward_status"
+        override val title: String = "查看积分与手机克制状态"
+        override val description: String = "获取当前可用积分、今日已赚与已兑、手机克制守擂预计得分、可用快捷动作及可兑换奖励列表。"
+        override val paramsSchemaJson: String = """{"type":"object","properties":{}}"""
 
         override suspend fun execute(argsJson: String): PluginActionResult {
-            val repo = plugin.requireTodoRepository()
+            val rewardRepo = plugin.requireRewardRepository()
+            val usageOverview = plugin.requireUsageRepository().refresh()
+            val todayKey = PlannerEngine.todayDayKey()
+            val data = rewardRepo.data.value
+            val balance = data.availableBalance()
+            val todayEarned = data.todayEarned(todayKey)
+            val todaySpent = data.todaySpent(todayKey)
+            val preview = RewardEngine.buildTodayUsagePreview(
+                unlocks = usageOverview.todayUnlocks,
+                screenMillis = usageOverview.todayScreenMillis,
+                rules = data.rules,
+            )
+
+            val manualArr = JSONArray()
+            data.enabledRules()
+                .filter { it.triggerKind == RewardTriggerKind.MANUAL_ACTION }
+                .forEach { r ->
+                    manualArr.put(
+                        JSONObject()
+                            .put("id", r.id)
+                            .put("name", r.name)
+                            .put("points", r.points)
+                            .put("used_today", data.todayTriggerCount(r.id, todayKey))
+                            .put("daily_limit", r.dailyLimit ?: JSONObject.NULL),
+                    )
+                }
+            val rewardsArr = JSONArray()
+            data.activeRewards().forEach { item ->
+                rewardsArr.put(
+                    JSONObject()
+                        .put("id", item.id)
+                        .put("name", item.name)
+                        .put("cost", item.cost)
+                        .put("affordable", balance >= item.cost),
+                )
+            }
+            val payload = JSONObject()
+                .put("balance", balance)
+                .put("today_earned", todayEarned)
+                .put("today_spent", todaySpent)
+                .put("today_unlocks", preview.unlocks)
+                .put("today_screen_minutes", preview.screenMinutes)
+                .put("projected_usage_points", preview.projectedPoints)
+                .put("manual_actions", manualArr)
+                .put("rewards", rewardsArr)
+
+            val summary = "当前可用积分 $balance（今日 +$todayEarned，已兑 $todaySpent）；" +
+                "今日解锁 ${preview.unlocks} 次、屏幕 ${preview.screenMinutes} 分钟，保持当前克制明日预计可得 +${preview.projectedPoints} 分"
+            return PluginActionResult(ok = true, summary = summary, payloadJson = payload.toString())
+        }
+    },
+
+    object : PluginAction {
+        override val id: String = "reward_trigger"
+        override val title: String = "记录积分（快捷动作或临时加分）"
+        override val description: String = "按名称匹配触发某条快捷加分动作（如“学习”“运动”“启动”），或直接记录一笔自定义临时加分。"
+        override val paramsSchemaJson: String =
+            """{"type":"object","properties":{"rule_id":{"type":"string","description":"可选：快捷动作规则 ID"},"keyword":{"type":"string","description":"可选：快捷动作名称关键词"},"title":{"type":"string","description":"自定义临时加分标题（当不走已有规则时使用）"},"points":{"type":"integer","description":"自定义临时加分数值（>0）"},"detail":{"type":"string","description":"可选备注"}}}"""
+
+        override suspend fun execute(argsJson: String): PluginActionResult {
+            val rewardRepo = plugin.requireRewardRepository()
             val args = runCatching { JSONObject(argsJson) }.getOrNull()
                 ?: return PluginActionResult(ok = false, summary = "参数 JSON 无效")
-            val text = args.optString("text", "").trim()
-            if (text.isBlank()) {
-                return PluginActionResult(ok = false, summary = "碎碎念内容不能为空")
+            val todayKey = PlannerEngine.todayDayKey()
+            val ruleId = args.optString("rule_id", "").trim()
+            val keyword = args.optString("keyword", "").trim()
+            val title = args.optString("title", "").trim()
+            val points = args.optInt("points", 0)
+            val detail = args.optString("detail", "").trim()
+
+            val manualRules = rewardRepo.data.value.enabledRules()
+                .filter { it.triggerKind == RewardTriggerKind.MANUAL_ACTION }
+            val matchedRule = when {
+                ruleId.isNotBlank() -> manualRules.firstOrNull { it.id == ruleId }
+                keyword.isNotBlank() -> manualRules.firstOrNull { it.name.contains(keyword, ignoreCase = true) }
+                title.isNotBlank() && points <= 0 -> manualRules.firstOrNull { it.name.contains(title, ignoreCase = true) }
+                else -> null
             }
-            val created = repo.addMemo(text)
-                ?: return PluginActionResult(ok = false, summary = "写入碎碎念失败")
-            val activeCount = repo.data.value.activeMemos().size
-            return PluginActionResult(
-                ok = true,
-                summary = "已记下碎碎念「${created.content}」（当前未收纳 $activeCount 条）",
-                payloadJson = JSONObject()
-                    .put("id", created.id)
-                    .put("content", created.content)
-                    .put("active_memos_count", activeCount)
-                    .toString(),
+
+            val res = if (matchedRule != null) {
+                rewardRepo.triggerManualRule(matchedRule.id, todayKey, detail = detail)
+            } else {
+                val cleanTitle = title.ifBlank { keyword }
+                rewardRepo.addCustomBonus(title = cleanTitle, points = points, detail = detail, dayKey = todayKey)
+            }
+
+            return res.fold(
+                onSuccess = { entry ->
+                    val newBal = rewardRepo.data.value.availableBalance()
+                    PluginActionResult(
+                        ok = true,
+                        summary = "已记录「${entry.title}」+${entry.pointsDelta} 积分（当前余额 $newBal）",
+                        payloadJson = JSONObject()
+                            .put("entry_id", entry.id)
+                            .put("points", entry.pointsDelta)
+                            .put("balance", newBal)
+                            .toString(),
+                    )
+                },
+                onFailure = { err ->
+                    PluginActionResult(ok = false, summary = err.message ?: "记录积分失败")
+                },
             )
         }
     },
 
     object : PluginAction {
-        override val id: String = "todo_list_memos"
-        override val title: String = "查看未收纳碎碎念"
-        override val description: String = "列出当前尚未收纳归档的碎碎念条目，便于回顾或整理。"
+        override val id: String = "reward_redeem"
+        override val title: String = "兑换积分奖励"
+        override val description: String = "使用可用积分兑换无愧疚奖励池中的某项奖励。"
         override val paramsSchemaJson: String =
-            """{"type":"object","properties":{"limit":{"type":"integer","description":"最多返回条数，默认 20"}}}"""
+            """{"type":"object","properties":{"reward_id":{"type":"string","description":"可选：奖励项 ID"},"keyword":{"type":"string","description":"可选：奖励名称关键词"}}}"""
 
         override suspend fun execute(argsJson: String): PluginActionResult {
-            val repo = plugin.requireTodoRepository()
-            val args = runCatching { JSONObject(argsJson.ifBlank { "{}" }) }.getOrDefault(JSONObject())
-            val limit = args.optInt("limit", 20).coerceIn(1, 100)
-            val memos = repo.data.value.activeMemos()
-            val arr = JSONArray()
-            memos.take(limit).forEach { m ->
-                arr.put(JSONObject().put("id", m.id).put("content", m.content).put("createdAt", m.createdAt))
+            val rewardRepo = plugin.requireRewardRepository()
+            val args = runCatching { JSONObject(argsJson) }.getOrNull()
+                ?: return PluginActionResult(ok = false, summary = "参数 JSON 无效")
+            val rewardId = args.optString("reward_id", "").trim()
+            val keyword = args.optString("keyword", "").trim()
+            val items = rewardRepo.data.value.activeRewards()
+            val target = when {
+                rewardId.isNotBlank() -> items.firstOrNull { it.id == rewardId }
+                keyword.isNotBlank() -> items.firstOrNull { it.name.contains(keyword, ignoreCase = true) }
+                else -> null
+            } ?: return PluginActionResult(ok = false, summary = "未找到匹配的奖励项")
+
+            val todayKey = PlannerEngine.todayDayKey()
+            return rewardRepo.redeemReward(target.id, todayKey).fold(
+                onSuccess = { entry ->
+                    val newBal = rewardRepo.data.value.availableBalance()
+                    PluginActionResult(
+                        ok = true,
+                        summary = "已兑换「${target.name}」（-${target.cost} 分，剩余 $newBal 积分）",
+                        payloadJson = JSONObject()
+                            .put("entry_id", entry.id)
+                            .put("cost", target.cost)
+                            .put("balance", newBal)
+                            .toString(),
+                    )
+                },
+                onFailure = { err ->
+                    PluginActionResult(ok = false, summary = err.message ?: "兑换失败")
+                },
+            )
+        }
+    },
+
+    object : PluginAction {
+        override val id: String = "reward_save_rule"
+        override val title: String = "新增或更新动态积分规则"
+        override val description: String = "动态创建一条新的积分规则（支持快捷动作、待办联动、习惯打卡、规划完成、手机解锁/屏幕时长克制）。"
+        override val paramsSchemaJson: String =
+            """{"type":"object","properties":{"name":{"type":"string","description":"规则名称"},"points":{"type":"integer","description":"加分数值 (>0)"},"trigger":{"type":"string","enum":["manual_action","todo_complete","habit_checkin","plan_complete","phone_usage"],"description":"规则类型"},"daily_limit":{"type":"integer","description":"可选：每日上限次数"},"keyword":{"type":"string","description":"可选：待办/规划标题关键词（逗号分隔）"},"todo_scope":{"type":"string","enum":["any","top_level","subtask","pinned"],"description":"待办范围"},"usage_metric":{"type":"string","enum":["unlocks_under","screen_minutes_under","both_under"],"description":"手机克制指标"},"max_unlocks":{"type":"integer","description":"解锁次数上限"},"max_screen_minutes":{"type":"integer","description":"屏幕时长上限（分钟）"}},"required":["name","points","trigger"]}"""
+
+        override suspend fun execute(argsJson: String): PluginActionResult {
+            val rewardRepo = plugin.requireRewardRepository()
+            val args = runCatching { JSONObject(argsJson) }.getOrNull()
+                ?: return PluginActionResult(ok = false, summary = "参数 JSON 无效")
+            val name = args.optString("name", "").trim()
+            val points = args.optInt("points", 0)
+            if (name.isBlank() || points <= 0) {
+                return PluginActionResult(ok = false, summary = "规则名称不能为空且分值须大于 0")
             }
+            val trigger = when (args.optString("trigger", "manual_action").lowercase()) {
+                "todo_complete" -> RewardTriggerKind.TODO_COMPLETE
+                "habit_checkin" -> RewardTriggerKind.HABIT_CHECKIN
+                "plan_complete" -> RewardTriggerKind.PLAN_COMPLETE
+                "phone_usage" -> RewardTriggerKind.PHONE_USAGE
+                else -> RewardTriggerKind.MANUAL_ACTION
+            }
+            val todoScope = when (args.optString("todo_scope", "any").lowercase()) {
+                "top_level" -> TodoMatchScope.TOP_LEVEL_ONLY
+                "subtask" -> TodoMatchScope.SUBTASK_ONLY
+                "pinned" -> TodoMatchScope.PINNED_ONLY
+                else -> TodoMatchScope.ANY
+            }
+            val usageMetric = when (args.optString("usage_metric", "unlocks_under").lowercase()) {
+                "screen_minutes_under" -> PhoneUsageMetric.SCREEN_MINUTES_UNDER
+                "both_under" -> PhoneUsageMetric.BOTH_UNDER
+                else -> PhoneUsageMetric.UNLOCKS_UNDER
+            }
+            val saved = rewardRepo.saveRule(
+                RewardRule(
+                    id = "",
+                    name = name,
+                    points = points,
+                    triggerKind = trigger,
+                    dailyLimit = args.optInt("daily_limit", 0).takeIf { it > 0 },
+                    keyword = args.optString("keyword", "").trim(),
+                    todoScope = todoScope,
+                    planScope = PlanMatchScope.ANY,
+                    usageMetric = usageMetric,
+                    maxUnlocks = args.optInt("max_unlocks", 25).coerceAtLeast(1),
+                    maxScreenMinutes = args.optInt("max_screen_minutes", 120).coerceAtLeast(5),
+                ),
+            )
             return PluginActionResult(
                 ok = true,
-                summary = "当前共有 ${memos.size} 条未收纳碎碎念",
+                summary = "已保存积分规则「${saved.name}」（+${saved.points} 分）",
                 payloadJson = JSONObject()
-                    .put("total", memos.size)
-                    .put("items", arr)
+                    .put("id", saved.id)
+                    .put("name", saved.name)
+                    .put("points", saved.points)
                     .toString(),
             )
         }

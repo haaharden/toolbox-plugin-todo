@@ -1,8 +1,11 @@
 package com.self.phonetodo.sync
 
+import com.self.phonetodo.data.RewardRepository
 import com.self.phonetodo.data.SettingsRepository
 import com.self.phonetodo.data.TodoRepository
+import com.self.phonetodo.domain.RewardEngine
 import com.self.phonetodo.domain.SyncMerger
+import com.self.phonetodo.model.RewardData
 import com.self.phonetodo.model.TodoData
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -34,10 +37,16 @@ import java.util.concurrent.TimeUnit
 class GithubSyncManager(
     private val todoRepository: TodoRepository,
     private val settingsRepository: SettingsRepository,
+    private val rewardRepository: RewardRepository? = null,
 ) {
     internal data class RemoteFile(
         val sha: String,
         val data: TodoData?,
+    )
+
+    private data class RemoteRawFile(
+        val sha: String,
+        val rawText: String,
     )
 
     internal class ShaConflictException(msg: String) : Exception(msg)
@@ -50,6 +59,7 @@ class GithubSyncManager(
 
     companion object {
         const val SYNC_FILE_PATH = "sync-data.json"
+        const val REWARDS_SYNC_FILE_PATH = "rewards.json"
         private val REPO_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
         private val metaJson = Json { ignoreUnknownKeys = true }
 
@@ -188,12 +198,16 @@ class GithubSyncManager(
                     return@runCatching "未启用 GitHub 同步"
                 }
 
-                val uploaded = runSyncLoop(
+                val uploadedTodo = runSyncLoop(
                     repo = repo,
                     token = token,
                     todoRepository = todoRepository,
                     transport = httpTransport,
                 )
+                val uploadedRewards = rewardRepository?.let { rRepo ->
+                    syncRewardsFile(repo, token, rRepo)
+                } ?: false
+                val uploaded = uploadedTodo || uploadedRewards
 
                 val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
                 val statusMsg = if (uploaded) "同步成功 ($timeStr)" else "已是最新 ($timeStr)"
@@ -240,14 +254,59 @@ class GithubSyncManager(
         }
     }
 
+    private fun syncRewardsFile(
+        repo: String,
+        token: String,
+        rRepo: RewardRepository,
+        maxRounds: Int = 3,
+    ): Boolean {
+        var uploadedAny = false
+        for (round in 0 until maxRounds) {
+            val remoteRaw = fetchRemoteRawFile(repo, token, REWARDS_SYNC_FILE_PATH)
+            val remoteData = remoteRaw?.rawText?.takeIf { it.isNotBlank() }?.let {
+                runCatching { rRepo.json.decodeFromString<RewardData>(it) }.getOrNull()
+            }
+            val localSnapshot = rRepo.data.value
+            val merged = if (remoteData != null) {
+                RewardEngine.merge(localSnapshot, remoteData)
+            } else {
+                localSnapshot
+            }
+            val remoteUnchanged = remoteData != null && RewardEngine.isSemanticallyEqual(merged, remoteData)
+            if (!remoteUnchanged) {
+                verifyRepoAccess(repo, token)
+                val serialized = rRepo.json.encodeToString(RewardData.serializer(), merged)
+                try {
+                    putRemoteFileAtPath(repo, token, REWARDS_SYNC_FILE_PATH, serialized, remoteRaw?.sha)
+                    uploadedAny = true
+                } catch (e: ShaConflictException) {
+                    if (round == maxRounds - 1) throw e
+                    continue
+                }
+            }
+            val postLocal = rRepo.mergeFromSync(merged)
+            if (RewardEngine.isSemanticallyEqual(postLocal, merged)) {
+                return uploadedAny
+            }
+        }
+        return uploadedAny
+    }
+
     private fun fetchRemoteFile(repo: String, token: String): RemoteFile? {
-        val req = baseRequest("https://api.github.com/repos/$repo/contents/$SYNC_FILE_PATH", token)
+        val raw = fetchRemoteRawFile(repo, token, SYNC_FILE_PATH) ?: return null
+        val parsed = raw.rawText.takeIf { it.isNotBlank() }?.let {
+            todoRepository.json.decodeFromString<TodoData>(it)
+        }
+        return RemoteFile(sha = raw.sha, data = parsed)
+    }
+
+    private fun fetchRemoteRawFile(repo: String, token: String, path: String): RemoteRawFile? {
+        val req = baseRequest("https://api.github.com/repos/$repo/contents/$path", token)
             .get()
             .build()
         http.newCall(req).execute().use { resp ->
             when (resp.code) {
                 404 -> {
-                    // Distinguish between missing file (brand new sync) and missing/unauthorized/public repo
                     verifyRepoAccess(repo, token)
                     return null
                 }
@@ -263,15 +322,10 @@ class GithubSyncManager(
             val rawJson = if (rawBase64.isNotBlank()) {
                 String(Base64.getMimeDecoder().decode(rawBase64), Charsets.UTF_8)
             } else {
-                // Fallback for files > 1 MB where GitHub omits inline content
                 val downloadUrl = obj["download_url"]?.jsonPrimitive?.content.orEmpty()
                 if (downloadUrl.isNotBlank()) downloadRawUrl(downloadUrl, token) else ""
             }
-
-            val parsed = rawJson.takeIf { it.isNotBlank() }?.let {
-                todoRepository.json.decodeFromString<TodoData>(it)
-            }
-            return RemoteFile(sha = sha, data = parsed)
+            return RemoteRawFile(sha = sha, rawText = rawJson)
         }
     }
 
@@ -284,6 +338,10 @@ class GithubSyncManager(
     }
 
     private fun putRemoteFile(repo: String, token: String, content: String, sha: String?) {
+        putRemoteFileAtPath(repo, token, SYNC_FILE_PATH, content, sha)
+    }
+
+    private fun putRemoteFileAtPath(repo: String, token: String, path: String, content: String, sha: String?) {
         val encoded = Base64.getEncoder().encodeToString(content.toByteArray(Charsets.UTF_8))
         val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val payload = buildJsonObject {
@@ -294,7 +352,7 @@ class GithubSyncManager(
             }
         }.toString()
 
-        val req = baseRequest("https://api.github.com/repos/$repo/contents/$SYNC_FILE_PATH", token)
+        val req = baseRequest("https://api.github.com/repos/$repo/contents/$path", token)
             .put(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 

@@ -80,6 +80,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.self.phonetodo.data.RewardRepository
 import com.self.phonetodo.data.SettingsRepository
 import com.self.phonetodo.data.TodoRepository
 import com.self.phonetodo.data.UsageRepository
@@ -90,6 +91,7 @@ import com.self.phonetodo.model.PhoneTodoRuntimeHost
 import com.self.phonetodo.model.Plan
 import com.self.phonetodo.model.PlanScope
 import com.self.phonetodo.model.PlanStatus
+import com.self.phonetodo.model.RewardTriggerKind
 import com.self.phonetodo.model.ThemeMode
 import com.self.phonetodo.model.Todo
 import com.self.phonetodo.model.UsageOverview
@@ -107,9 +109,11 @@ import com.self.phonetodo.ui.components.TodoHaptics
 import com.self.phonetodo.ui.components.TodoMotion
 import com.self.phonetodo.ui.components.applePress
 import com.self.phonetodo.ui.importer.ImportScreen
-import com.self.phonetodo.ui.memo.MemoScreen
 import com.self.phonetodo.ui.plan.PlanEditorSheet
 import com.self.phonetodo.ui.plan.PlanScreen
+import com.self.phonetodo.ui.reward.RewardLedgerScreen
+import com.self.phonetodo.ui.reward.RewardRulesScreen
+import com.self.phonetodo.ui.reward.RewardScreen
 import com.self.phonetodo.ui.settings.SettingsActions
 import com.self.phonetodo.ui.settings.SettingsScreen
 import com.self.phonetodo.ui.settings.SettingsUiState
@@ -147,8 +151,8 @@ import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
 
-private enum class MainTab { TODOS, PLANS, MEMOS }
-private enum class OverlayPage { NONE, STATS, IMPORT, SETTINGS, HABITS }
+private enum class MainTab { TODOS, PLANS, REWARDS }
+private enum class OverlayPage { NONE, STATS, IMPORT, SETTINGS, HABITS, REWARD_RULES, REWARD_LEDGER }
 
 private data class ActionBannerState(
     val id: Long,
@@ -169,7 +173,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
     override val id: String = PLUGIN_ID
     override val displayName: String = "待办与规划"
     override val shortLabel: String = "待办"
-    override val subtitle: String = "待办、个人规划、习惯与碎碎念"
+    override val subtitle: String = "待办、个人规划、习惯与积分"
     override val icon = Icons.Rounded.CheckCircleOutline
     override val accentColor: Color = Color(0xFF2EA88D)
     override val versionName: String = BuildConfig.PLUGIN_VERSION
@@ -195,12 +199,12 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
             ),
         ),
         PluginShortcut(
-            id = "open_todo_memos",
-            shortLabel = "记碎碎念",
-            longLabel = "快速记录一条碎碎念",
+            id = "open_todo_rewards",
+            shortLabel = "我的积分",
+            longLabel = "查看积分、快捷加分与兑换",
             extras = mapOf(
                 "toolbox_plugin" to PLUGIN_ID,
-                PhoneTodoComponentNames.EXTRA_OPEN_TAB to "memos",
+                PhoneTodoComponentNames.EXTRA_OPEN_TAB to "rewards",
             ),
         ),
     )
@@ -225,6 +229,8 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         private set
     lateinit var todoRepository: TodoRepository
         private set
+    lateinit var rewardRepository: RewardRepository
+        private set
     lateinit var usageRepository: UsageRepository
         private set
     lateinit var reminderScheduler: ReminderScheduler
@@ -246,6 +252,18 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         val app = appRef ?: error("TodoPlugin has no Application bound")
         onActivate(app)
         return todoRepository
+    }
+
+    internal fun requireRewardRepository(): RewardRepository {
+        val app = appRef ?: error("TodoPlugin has no Application bound")
+        onActivate(app)
+        return rewardRepository
+    }
+
+    internal fun requireUsageRepository(): UsageRepository {
+        val app = appRef ?: error("TodoPlugin has no Application bound")
+        onActivate(app)
+        return usageRepository
     }
 
     internal fun requireSettingsRepository(): SettingsRepository {
@@ -296,6 +314,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
 
         settingsRepository = SettingsRepository(app)
         todoRepository = TodoRepository(app)
+        rewardRepository = RewardRepository(app)
         usageRepository = UsageRepository(app)
         reminderScheduler = ReminderScheduler(app, todoRepository)
         unlockBannerController = UnlockBannerController(
@@ -306,11 +325,17 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         githubSyncManager = GithubSyncManager(
             todoRepository = todoRepository,
             settingsRepository = settingsRepository,
+            rewardRepository = rewardRepository,
         )
 
         todoRepository.onDataMutated = { data, triggerSync ->
             reminderScheduler.syncAll(data, fireMissed = false)
             refreshWidgetAsync()
+            if (triggerSync && settingsRepository.settings.value.githubSyncEnabled) {
+                scheduleDebouncedSync()
+            }
+        }
+        rewardRepository.onDataMutated = { _, triggerSync ->
             if (triggerSync && settingsRepository.settings.value.githubSyncEnabled) {
                 scheduleDebouncedSync()
             }
@@ -323,6 +348,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         reminderScheduler.syncAll(fireMissed = true)
         usageRepository.refresh()
         activatedFlag = true
+        settleYesterdayPhoneRewards(force = false)
     }
 
     override fun onEnabledChanged(app: Application, enabled: Boolean, registry: ToolboxServiceRegistry) {
@@ -347,7 +373,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         resumeTickState++
         usageRepository.refresh()
         reminderScheduler.syncAll(fireMissed = true)
-        checkMemoTidyReminder()
+        settleYesterdayPhoneRewards(force = false)
         syncIfStale()
         ensureMonitorServiceRunning(activity)
     }
@@ -372,8 +398,8 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
                 requestedTabState = MainTab.PLANS
                 matched = true
             }
-            "memos" -> {
-                requestedTabState = MainTab.MEMOS
+            "rewards", "memos" -> {
+                requestedTabState = MainTab.REWARDS
                 matched = true
             }
             "today", "todos" -> {
@@ -403,7 +429,14 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         if (activatedFlag) todoRepository.data.value.activeTodos().firstOrNull { it.id == todoId } else null
 
     override fun toggleTodoDone(todoId: String) {
-        if (activatedFlag) todoRepository.toggleTodoDone(todoId)
+        if (!activatedFlag) return
+        val res = todoRepository.toggleTodoDone(todoId) ?: return
+        val todayKey = PlannerEngine.todayDayKey()
+        if (!res.previous.done || res.advancedNextAt != null) {
+            rewardRepository.awardForTodoCompleted(res.previous, todayKey)
+        } else {
+            rewardRepository.revokeForTodoUncompleted(res.previous.id)
+        }
     }
 
     override fun snoozeReminder(todoId: String, minutes: Long) {
@@ -445,28 +478,22 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         if (!activatedFlag || !enabledFlag) return
         usageRepository.refresh()
         reminderScheduler.syncAll(fireMissed = true)
-        checkMemoTidyReminder()
+        settleYesterdayPhoneRewards(force = false)
     }
 
-    fun checkMemoTidyReminder(nowMs: Long = System.currentTimeMillis()) {
-        val app = appRef ?: return
-        if (!activatedFlag || !enabledFlag) return
-        val s = settingsRepository.settings.value
-        val data = todoRepository.data.value
-        val today = PlannerEngine.todayDayKey(nowMs)
-        val status = PlannerEngine.evaluateMemoTidy(
-            activeMemos = data.activeMemos(),
-            memoLastTidiedAt = data.memoLastTidiedAt,
-            enabled = s.memoTidyEnabled,
-            threshold = s.memoTidyThreshold,
-            maxDays = s.memoTidyMaxDays,
-            lastRemindedDay = s.memoLastRemindedDay,
+    fun settleYesterdayPhoneRewards(force: Boolean = false, nowMs: Long = System.currentTimeMillis()): Int {
+        if (!activatedFlag || !enabledFlag) return 0
+        val overview = usageRepository.refresh(nowMs)
+        val todayKey = PlannerEngine.todayDayKey(nowMs)
+        val yesterdayKey = PlannerEngine.shiftDayKey(todayKey, -1L)
+        val result = rewardRepository.settlePhoneUsageForDay(
+            targetDayKey = yesterdayKey,
+            unlocks = overview.yesterdayUnlocks,
+            screenMillis = overview.yesterdayScreenMillis,
+            force = force,
             nowMs = nowMs,
         )
-        if (status.needsTidy && !status.snoozedToday) {
-            NotificationHelper.showMemoTidyNotification(app, status.bannerTitle, status.bannerSubtitle)
-            settingsRepository.update { it.copy(memoLastRemindedDay = today) }
-        }
+        return result.totalPoints
     }
 
     override fun refreshUsageOverview(nowMs: Long): UsageOverview =
@@ -506,7 +533,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
     override fun rememberSummary(): PluginSummary {
         if (!activatedFlag) return PluginSummary(statusText = subtitle)
         val data by todoRepository.data.collectAsState()
-        val settings by settingsRepository.settings.collectAsState()
+        val rewardData by rewardRepository.data.collectAsState()
         val nowMs = System.currentTimeMillis()
         val todayKey = PlannerEngine.todayDayKey(nowMs)
         val todayPending = remember(data, todayKey) {
@@ -517,30 +544,16 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
         val activePlansCount = remember(data) {
             data.activePlans().count { it.parentId == null && !it.isCompleted() }
         }
-        val activeMemos = remember(data) { data.activeMemos() }
-        val tidyStatus = remember(activeMemos, data.memoLastTidiedAt, settings) {
-            PlannerEngine.evaluateMemoTidy(
-                activeMemos = activeMemos,
-                memoLastTidiedAt = data.memoLastTidiedAt,
-                enabled = settings.memoTidyEnabled,
-                threshold = settings.memoTidyThreshold,
-                maxDays = settings.memoTidyMaxDays,
-                lastRemindedDay = settings.memoLastRemindedDay,
-                nowMs = nowMs,
-            )
-        }
+        val balance = remember(rewardData) { rewardData.availableBalance() }
         val statusText = when {
-            tidyStatus.needsTidy -> "今日 $todayPending 项待办 · ${activeMemos.size} 条碎碎念待收纳"
-            todayPending > 0 && activePlansCount > 0 -> "今日 $todayPending 项待办 · 进行中规划 $activePlansCount 项"
-            todayPending > 0 -> "今日 $todayPending 项待办 · 碎碎念 ${activeMemos.size} 条"
-            activePlansCount > 0 -> "今日待办已清零 · 进行中规划 $activePlansCount 项"
-            activeMemos.isNotEmpty() -> "今日待办已清零 · 碎碎念 ${activeMemos.size} 条"
-            else -> "今日待办已清零，轻松状态"
+            todayPending > 0 -> "今日 $todayPending 项待办 · 可用 $balance 积分"
+            activePlansCount > 0 -> "今日待办已清零 · 可用 $balance 积分"
+            else -> "可用 $balance 积分 · 轻松状态"
         }
         return PluginSummary(
             statusText = statusText,
             badgeCount = todayPending,
-            hasAlertDot = tidyStatus.needsTidy,
+            hasAlertDot = false,
         )
     }
 
@@ -615,6 +628,7 @@ private fun TodoPluginRoot(
     onRequestedTodoIdConsumed: () -> Unit,
 ) {
     val todoData by plugin.todoRepository.data.collectAsState()
+    val rewardData by plugin.rewardRepository.data.collectAsState()
     val recoveryNotice by plugin.todoRepository.recoveryNotice.collectAsState()
     val usageOverview by plugin.usageRepository.overview.collectAsState()
     val settings by plugin.settingsRepository.settings.collectAsState()
@@ -625,6 +639,7 @@ private fun TodoPluginRoot(
     var currentTab by remember { mutableStateOf(MainTab.TODOS) }
     var overlayPage by remember { mutableStateOf(OverlayPage.NONE) }
     var lastOverlayPage by remember { mutableStateOf(OverlayPage.SETTINGS) }
+    var pendingRuleCreateKind by remember { mutableStateOf<RewardTriggerKind?>(null) }
     if (overlayPage != OverlayPage.NONE) {
         lastOverlayPage = overlayPage
     }
@@ -647,6 +662,7 @@ private fun TodoPluginRoot(
     var activeIsToday by remember { mutableStateOf(true) }
 
     val todayKey = remember(nowMillis) { PlannerEngine.todayDayKey(nowMillis) }
+    val yesterdayKey = remember(todayKey) { PlannerEngine.shiftDayKey(todayKey, -1L) }
 
     fun handleSendPlanToToday(plan: Plan) {
         val res = plugin.todoRepository.sendPlanToTodayTodo(
@@ -671,32 +687,71 @@ private fun TodoPluginRoot(
         val res = plugin.todoRepository.toggleTodoDone(id)
         if (res != null) {
             val prev = res.previous
+            val completedNow = !prev.done || res.advancedNextAt != null
+            val award = if (completedNow) {
+                plugin.rewardRepository.awardForTodoCompleted(prev, todayKey)
+            } else {
+                plugin.rewardRepository.revokeForTodoUncompleted(prev.id)
+                null
+            }
+            val awardedIds = award?.entries?.map { it.id }.orEmpty()
+            val ptsSuffix = if (award != null && award.awarded) " · +${award.totalPoints} 分" else ""
+            val undoBoth: () -> Unit = {
+                plugin.todoRepository.restoreTodo(prev)
+                if (awardedIds.isNotEmpty()) {
+                    plugin.rewardRepository.revokeEntries(awardedIds)
+                }
+            }
             if (res.advancedNextAt != null) {
                 val tz = prev.reminder?.timeZone ?: settings.defaultTimeZone
                 val nextLabel = ReminderCalculator.formatIn(res.advancedNextAt, tz)
                 actionBanner = ActionBannerState(
                     id = System.nanoTime(),
-                    message = "已完成本次 · 下次 $nextLabel",
+                    message = "已完成本次$ptsSuffix · 下次 $nextLabel",
                     actionLabel = "撤销",
-                    onAction = { plugin.todoRepository.restoreTodo(prev) },
+                    onAction = undoBoth,
                 )
             } else if (res.autoCompletedParentTitle != null) {
                 val pTitle = res.autoCompletedParentTitle.take(12)
                 actionBanner = ActionBannerState(
                     id = System.nanoTime(),
-                    message = "子任务全清 · 已完成「$pTitle」",
+                    message = "子任务全清 · 已完成「$pTitle」$ptsSuffix",
                     actionLabel = "撤销",
-                    onAction = { plugin.todoRepository.restoreTodo(prev) },
+                    onAction = undoBoth,
                 )
             } else if (!prev.done) {
                 val label = prev.text.take(14) + if (prev.text.length > 14) "…" else ""
                 actionBanner = ActionBannerState(
                     id = System.nanoTime(),
-                    message = "已完成「$label」",
+                    message = "已完成「$label」$ptsSuffix",
                     actionLabel = "撤销",
-                    onAction = { plugin.todoRepository.restoreTodo(prev) },
+                    onAction = undoBoth,
                 )
             }
+        }
+    }
+
+    fun handleToggleHabit(habitId: String, dayKey: String) {
+        val before = todoData.activeHabits().firstOrNull { it.id == habitId } ?: return
+        val wasDone = dayKey in before.completedDates
+        plugin.todoRepository.toggleHabitCheck(habitId, dayKey)
+        if (!wasDone) {
+            val award = plugin.rewardRepository.awardForHabitChecked(before, dayKey)
+            if (award.awarded) {
+                val awardedIds = award.entries.map { it.id }
+                val label = before.name.take(12)
+                actionBanner = ActionBannerState(
+                    id = System.nanoTime(),
+                    message = "已打卡「$label」 · +${award.totalPoints} 分",
+                    actionLabel = "撤销",
+                    onAction = {
+                        plugin.todoRepository.toggleHabitCheck(habitId, dayKey)
+                        plugin.rewardRepository.revokeEntries(awardedIds)
+                    },
+                )
+            }
+        } else {
+            plugin.rewardRepository.revokeForHabitUnchecked(habitId, dayKey)
         }
     }
 
@@ -704,21 +759,36 @@ private fun TodoPluginRoot(
         val res = plugin.todoRepository.togglePlanDone(id)
         if (res != null) {
             val prev = res.previous
+            val completedNow = !prev.isCompleted()
+            val award = if (completedNow) {
+                plugin.rewardRepository.awardForPlanCompleted(prev, todayKey)
+            } else {
+                plugin.rewardRepository.revokeForPlanUncompleted(prev.id)
+                null
+            }
+            val awardedIds = award?.entries?.map { it.id }.orEmpty()
+            val ptsSuffix = if (award != null && award.awarded) " · +${award.totalPoints} 分" else ""
+            val undoBoth: () -> Unit = {
+                plugin.todoRepository.restorePlan(prev)
+                if (awardedIds.isNotEmpty()) {
+                    plugin.rewardRepository.revokeEntries(awardedIds)
+                }
+            }
             if (res.autoCompletedParentTitle != null) {
                 val pTitle = res.autoCompletedParentTitle.take(12)
                 actionBanner = ActionBannerState(
                     id = System.nanoTime(),
-                    message = "子规划全清 · 已完成「$pTitle」",
+                    message = "子规划全清 · 已完成「$pTitle」$ptsSuffix",
                     actionLabel = "撤销",
-                    onAction = { plugin.todoRepository.restorePlan(prev) },
+                    onAction = undoBoth,
                 )
-            } else if (!prev.isCompleted()) {
+            } else if (completedNow) {
                 val label = prev.title.take(14) + if (prev.title.length > 14) "…" else ""
                 actionBanner = ActionBannerState(
                     id = System.nanoTime(),
-                    message = "已完成「$label」",
+                    message = "已完成「$label」$ptsSuffix",
                     actionLabel = "撤销",
-                    onAction = { plugin.todoRepository.restorePlan(prev) },
+                    onAction = undoBoth,
                 )
             }
         }
@@ -801,19 +871,8 @@ private fun TodoPluginRoot(
     val activePlans = remember(todoData) { todoData.activePlans() }
     val activePlanCount = remember(activePlans) { activePlans.count { it.parentId == null && !it.isCompleted() } }
     val allPendingCount = remember(todoData) { todoData.activeTodos().count { !it.done && it.parentId == null } }
-    val activeMemos = remember(todoData) { todoData.activeMemos() }
-    val archivedMemos = remember(todoData) { todoData.archivedMemos() }
-    val memoTidyStatus = remember(activeMemos, todoData.memoLastTidiedAt, settings, nowMillis) {
-        PlannerEngine.evaluateMemoTidy(
-            activeMemos = activeMemos,
-            memoLastTidiedAt = todoData.memoLastTidiedAt,
-            enabled = settings.memoTidyEnabled,
-            threshold = settings.memoTidyThreshold,
-            maxDays = settings.memoTidyMaxDays,
-            lastRemindedDay = settings.memoLastRemindedDay,
-            nowMs = nowMillis,
-        )
-    }
+    val rewardBalance = remember(rewardData) { rewardData.availableBalance() }
+    val rewardTodayEarned = remember(rewardData, todayKey) { rewardData.todayEarned(todayKey) }
 
     val overlayVisible = overlayPage != OverlayPage.NONE
     val mainScale by animateFloatAsState(
@@ -874,16 +933,11 @@ private fun TodoPluginRoot(
                             false,
                         )
 
-                        MainTab.MEMOS -> {
-                            val sub = if (memoTidyStatus.needsTidy) {
-                                "未收纳 ${memoTidyStatus.activeCount} 条 · 建议收纳"
-                            } else if (memoTidyStatus.activeCount > 0) {
-                                "${memoTidyStatus.activeCount} 条"
-                            } else {
-                                ""
-                            }
-                            Triple("碎碎念", sub, memoTidyStatus.needsTidy)
-                        }
+                        MainTab.REWARDS -> Triple(
+                            "积分",
+                            "可用 $rewardBalance · 今日 +$rewardTodayEarned",
+                            false,
+                        )
                     }
                     Text(
                         text = topTitle,
@@ -997,9 +1051,7 @@ private fun TodoPluginRoot(
                         onAddSubtask = { parentId, subText ->
                             plugin.todoRepository.addSubtask(parentId, subText)
                         },
-                        onToggleHabitCheck = { hid, dayKey ->
-                            plugin.todoRepository.toggleHabitCheck(hid, dayKey)
-                        },
+                        onToggleHabitCheck = ::handleToggleHabit,
                         onOpenHabits = { overlayPage = OverlayPage.HABITS },
                         onOpenPlan = {},
                         onSwitchToPlansTab = { currentTab = MainTab.PLANS },
@@ -1044,66 +1096,57 @@ private fun TodoPluginRoot(
                         },
                     )
 
-                    MainTab.MEMOS -> MemoScreen(
-                        activeMemos = activeMemos,
-                        archivedMemos = archivedMemos,
-                        activePlans = activePlans,
-                        tidyStatus = memoTidyStatus,
-                        nowMillis = nowMillis,
-                        onAddMemo = { plugin.todoRepository.addMemo(it) },
-                        onUpdateMemo = { id, text -> plugin.todoRepository.updateMemo(id, text) },
-                        onArchiveMemo = { memo ->
-                            val prev = plugin.todoRepository.archiveMemo(memo.id)
-                            if (prev != null) {
+                    MainTab.REWARDS -> RewardScreen(
+                        rewardData = rewardData,
+                        usageOverview = usageOverview,
+                        todayKey = todayKey,
+                        yesterdayKey = yesterdayKey,
+                        onTriggerManualRule = { rule ->
+                            plugin.rewardRepository.triggerManualRule(rule.id, todayKey).onSuccess { entry ->
                                 actionBanner = ActionBannerState(
                                     id = System.nanoTime(),
-                                    message = "已收纳这条碎碎念",
+                                    message = "「${rule.name}」+${entry.pointsDelta} 分",
                                     actionLabel = "撤销",
-                                    onAction = { plugin.todoRepository.unarchiveMemo(prev.id) },
+                                    onAction = { plugin.rewardRepository.revokeEntry(entry.id) },
                                 )
+                            }.onFailure { err ->
+                                Toast.makeText(activity, err.message ?: "暂时无法加分", Toast.LENGTH_SHORT).show()
                             }
                         },
-                        onUnarchiveMemo = { plugin.todoRepository.unarchiveMemo(it) },
-                        onArchiveAll = {
-                            val n = plugin.todoRepository.archiveAllActiveMemos()
-                            if (n > 0) Toast.makeText(activity, "已收纳 $n 条碎碎念", Toast.LENGTH_SHORT).show()
-                        },
-                        onConvertToTodo = { memo ->
-                            plugin.todoRepository.convertMemoToTodo(memo.id, PlanScope.BACKLOG, null)
-                            Toast.makeText(activity, "已转入所有待办并收纳", Toast.LENGTH_SHORT).show()
-                        },
-                        onConvertToNewPlan = { memo ->
-                            val created = plugin.todoRepository.convertMemoToPlan(memo.id)
-                            if (created != null) {
-                                Toast.makeText(activity, "已转入规划并收纳", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onAppendToPlanNote = { memo, planId ->
-                            if (plugin.todoRepository.appendMemoToPlanNote(memo.id, planId)) {
-                                Toast.makeText(activity, "已追加到规划思路并收纳", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onDeleteMemo = { memo ->
-                            val deleted = plugin.todoRepository.deleteMemo(memo.id)
-                            if (deleted != null) {
+                        onRedeemReward = { item ->
+                            plugin.rewardRepository.redeemReward(item.id, todayKey).onSuccess { entry ->
                                 actionBanner = ActionBannerState(
                                     id = System.nanoTime(),
-                                    message = "已删除碎碎念",
-                                    actionLabel = "撤销",
-                                    onAction = { plugin.todoRepository.restoreMemo(deleted) },
+                                    message = "已兑换「${item.name}」-${item.cost} 分",
+                                    actionLabel = "退回",
+                                    onAction = { plugin.rewardRepository.revokeEntry(entry.id) },
                                 )
+                            }.onFailure { err ->
+                                Toast.makeText(activity, err.message ?: "积分不足", Toast.LENGTH_SHORT).show()
                             }
                         },
-                        onClearArchived = {
-                            val n = plugin.todoRepository.clearArchivedMemos()
-                            if (n > 0) Toast.makeText(activity, "已清空 $n 条归档", Toast.LENGTH_SHORT).show()
+                        onSaveRewardItem = { item ->
+                            plugin.rewardRepository.saveRewardItem(item)
+                            Toast.makeText(activity, "已保存奖励「${item.name}」", Toast.LENGTH_SHORT).show()
                         },
-                        onSnoozeToday = {
-                            val todayStr = PlannerEngine.todayDayKey(nowMillis)
-                            plugin.settingsRepository.update { it.copy(memoLastRemindedDay = todayStr) }
-                            Toast.makeText(activity, "今日已暂停收纳提醒", Toast.LENGTH_SHORT).show()
+                        onDeleteRewardItem = { itemId ->
+                            plugin.rewardRepository.deleteRewardItem(itemId)
+                            Toast.makeText(activity, "已删除奖励项", Toast.LENGTH_SHORT).show()
                         },
-                        onOpenSettings = { overlayPage = OverlayPage.SETTINGS },
+                        onSettleYesterdayUsage = {
+                            val pts = plugin.settleYesterdayPhoneRewards(force = true)
+                            val msg = if (pts > 0) "昨日手机克制已结算 +$pts 分" else "昨日用机未达到奖励阈值"
+                            Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                        },
+                        onOpenRules = {
+                            pendingRuleCreateKind = null
+                            overlayPage = OverlayPage.REWARD_RULES
+                        },
+                        onOpenAddManualRule = {
+                            pendingRuleCreateKind = RewardTriggerKind.MANUAL_ACTION
+                            overlayPage = OverlayPage.REWARD_RULES
+                        },
+                        onOpenLedger = { overlayPage = OverlayPage.REWARD_LEDGER },
                     )
                 }
             }
@@ -1119,7 +1162,6 @@ private fun TodoPluginRoot(
         ) {
             AppleFloatingDock(
                 currentTab = currentTab,
-                showMemoBadge = memoTidyStatus.needsTidy,
                 onSelectTab = { next ->
                     if (next != currentTab) {
                         TodoHaptics.tick(view)
@@ -1230,8 +1272,51 @@ private fun TodoPluginRoot(
                                 )
                             },
                             onUpdateHabit = { plugin.todoRepository.updateHabit(it) },
-                            onToggleHabitCheck = { hid, dk -> plugin.todoRepository.toggleHabitCheck(hid, dk) },
+                            onToggleHabitCheck = ::handleToggleHabit,
                             onDeleteHabit = { plugin.todoRepository.deleteHabit(it) },
+                            onBack = { overlayPage = OverlayPage.NONE },
+                        )
+
+                        OverlayPage.REWARD_RULES -> RewardRulesScreen(
+                            rules = rewardData.activeRules(),
+                            categories = todoData.activeCategories(),
+                            plans = activePlans,
+                            habits = todoData.activeHabits(),
+                            initialCreateKind = pendingRuleCreateKind,
+                            onInitialCreateConsumed = { pendingRuleCreateKind = null },
+                            onSaveRule = { rule ->
+                                val saved = plugin.rewardRepository.saveRule(rule)
+                                Toast.makeText(activity, "已保存规则「${saved.name}」", Toast.LENGTH_SHORT).show()
+                            },
+                            onToggleRuleEnabled = { id, enabled ->
+                                plugin.rewardRepository.toggleRuleEnabled(id, enabled)
+                            },
+                            onDeleteRule = { id ->
+                                plugin.rewardRepository.deleteRule(id)
+                                Toast.makeText(activity, "已删除规则", Toast.LENGTH_SHORT).show()
+                            },
+                            onBack = { overlayPage = OverlayPage.NONE },
+                        )
+
+                        OverlayPage.REWARD_LEDGER -> RewardLedgerScreen(
+                            entries = rewardData.activeLedger(),
+                            todayKey = todayKey,
+                            yesterdayKey = yesterdayKey,
+                            onAddCustomBonus = { title, pts, detail ->
+                                plugin.rewardRepository.addCustomBonus(title, pts, detail, todayKey).onSuccess {
+                                    Toast.makeText(activity, "已记录「$title」+$pts 分", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onRecalculateYesterdayUsage = {
+                                val pts = plugin.settleYesterdayPhoneRewards(force = true)
+                                val msg = if (pts > 0) "已按最新规则重算昨日用机：+$pts 分" else "昨日用机未达到奖励阈值"
+                                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                            },
+                            onRevokeEntry = { entryId ->
+                                if (plugin.rewardRepository.revokeEntry(entryId)) {
+                                    Toast.makeText(activity, "已撤销该笔积分记录", Toast.LENGTH_SHORT).show()
+                                }
+                            },
                             onBack = { overlayPage = OverlayPage.NONE },
                         )
 
@@ -1366,7 +1451,7 @@ private fun TodoPluginRoot(
                 defaultPlanTarget = defaultTarget,
                 defaultReminderOn = true,
                 subtasks = liveSubtasks,
-                onToggleSubtask = { subId -> plugin.todoRepository.toggleTodoDone(subId) },
+                onToggleSubtask = ::handleToggleTodo,
                 onAddSubtask = liveEditing?.let { parent ->
                     { subText -> plugin.todoRepository.addSubtask(parent.id, subText) }
                 },
@@ -1472,7 +1557,7 @@ private fun TodoPluginRoot(
                         }
                     }
                 },
-                onToggleSubPlan = { subId -> plugin.todoRepository.togglePlanDone(subId) },
+                onToggleSubPlan = ::handleTogglePlan,
                 onAddSubPlan = livePlan?.takeIf { it.parentId == null }?.let { parent ->
                     { subTitle -> plugin.todoRepository.addSubPlan(parent.id, subTitle) }
                 },
@@ -1566,7 +1651,6 @@ private fun TodoPluginRoot(
 @Composable
 private fun AppleFloatingDock(
     currentTab: MainTab,
-    showMemoBadge: Boolean,
     onSelectTab: (MainTab) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1574,7 +1658,7 @@ private fun AppleFloatingDock(
         listOf(
             MainTab.TODOS to "待办",
             MainTab.PLANS to "规划",
-            MainTab.MEMOS to "碎碎念",
+            MainTab.REWARDS to "积分",
         )
     }
     val selectedIdx = tabs.indexOfFirst { it.first == currentTab }.coerceAtLeast(0)
@@ -1631,25 +1715,12 @@ private fun AppleFloatingDock(
                             ),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = textColor,
-                            )
-                            if (tab == MainTab.MEMOS && showMemoBadge) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.secondary),
-                                )
-                            }
-                        }
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = textColor,
+                        )
                     }
                 }
             }

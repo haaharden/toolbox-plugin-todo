@@ -1,12 +1,15 @@
 package com.self.phonetodo
 
+import com.self.phonetodo.data.RewardRepository
 import com.self.phonetodo.data.TodoRepository
 import com.self.phonetodo.domain.PlannerEngine
+import com.self.phonetodo.domain.RewardEngine
 import com.self.phonetodo.importer.TodoDataPort
 import com.self.phonetodo.model.Category
 import com.self.phonetodo.model.Habit
 import com.self.phonetodo.model.HabitFrequencyKind
 import com.self.phonetodo.model.Memo
+import com.self.phonetodo.model.PhoneUsageMetric
 import com.self.phonetodo.model.Plan
 import com.self.phonetodo.model.PlanHorizonType
 import com.self.phonetodo.model.PlanMilestone
@@ -15,9 +18,12 @@ import com.self.phonetodo.model.PlanStatus
 import com.self.phonetodo.model.Reminder
 import com.self.phonetodo.model.Repeat
 import com.self.phonetodo.model.RepeatKind
+import com.self.phonetodo.model.RewardRule
+import com.self.phonetodo.model.RewardTriggerKind
 import com.self.phonetodo.model.StageFocus
 import com.self.phonetodo.model.Todo
 import com.self.phonetodo.model.TodoData
+import com.self.phonetodo.model.TodoMatchScope
 import com.self.phonetodo.reminder.NotificationHelper
 import com.self.phonetodo.domain.ReminderCalculator
 import com.self.phonetodo.sync.GithubSyncManager
@@ -1114,5 +1120,118 @@ class PhoneTodoUnitTests {
         assertEquals("pl_1", merged.habits.first { it.id == "hb_1" }.planId)
         // And GithubSyncManager detects that remoteV5 needs re-upload to restore v6 fields
         assertFalse(GithubSyncManager.isSemanticallyEqual(merged, remoteV5))
+    }
+
+    @Test
+    fun rewards_dynamicRulesLinkedAwardsPhoneTiersRedemptionAndSyncMerge() {
+        val tempDir = Files.createTempDirectory("phonetodo_rewards").toFile()
+        try {
+            val repo = RewardRepository(tempDir)
+            val today = "2026-12-01"
+            val yesterday = "2026-11-30"
+
+            // 1. Default rules & rewards are seeded automatically
+            assertTrue(repo.data.value.activeRules().isNotEmpty())
+            assertTrue(repo.data.value.activeRewards().isNotEmpty())
+            assertEquals(0, repo.data.value.availableBalance())
+
+            // 2. Completing a pinned study todo stacks top-level (+5) + pinned (+10) + study keyword (+10) = +25
+            val studyTodo = Todo(id = "t_study", text = "复习英语背单词", pinned = true)
+            val todoAward = repo.awardForTodoCompleted(studyTodo, today)
+            assertEquals(25, todoAward.totalPoints)
+            assertEquals(25, repo.data.value.availableBalance())
+
+            // Dedup: calling again on the same todo + day awards 0
+            assertEquals(0, repo.awardForTodoCompleted(studyTodo, today).totalPoints)
+
+            // Unchecking revokes all 25 points cleanly
+            assertEquals(25, repo.revokeForTodoUncompleted(studyTodo.id, today))
+            assertEquals(0, repo.data.value.availableBalance())
+
+            // 3. Habit check-in (+10) & Plan completion (+80) + revoke
+            val habit = Habit(id = "hb_read", name = "每天阅读")
+            assertEquals(10, repo.awardForHabitChecked(habit, today).totalPoints)
+            assertEquals(10, repo.revokeForHabitUnchecked(habit.id, today))
+
+            val plan = Plan(id = "pl_1", title = "阶段目标", parentId = null)
+            assertEquals(80, repo.awardForPlanCompleted(plan, today).totalPoints)
+            assertEquals(80, repo.data.value.availableBalance())
+            assertEquals(80, repo.revokeForPlanUncompleted(plan.id))
+            assertEquals(0, repo.data.value.availableBalance())
+
+            // 4. Phone discipline tiered evaluation:
+            // unlocks=20 (<=25 -> +30, does NOT also add <=40 +15) + screen=150m (<=210 -> +15) = +45
+            val settle1 = repo.settlePhoneUsageForDay(
+                targetDayKey = yesterday,
+                unlocks = 20,
+                screenMillis = 150L * 60_000L,
+            )
+            assertFalse(settle1.alreadySettled)
+            assertEquals(45, settle1.totalPoints)
+            assertEquals(45, repo.data.value.availableBalance())
+
+            // Calling again without force is a no-op
+            val settleDup = repo.settlePhoneUsageForDay(yesterday, unlocks = 10, screenMillis = 60L * 60_000L)
+            assertTrue(settleDup.alreadySettled)
+            assertEquals(45, repo.data.value.availableBalance())
+
+            // Force recalculating with stricter performance (15 unlocks & 90m -> +30 + +30 = +60) replaces old entries
+            val settleForce = repo.settlePhoneUsageForDay(
+                targetDayKey = yesterday,
+                unlocks = 15,
+                screenMillis = 90L * 60_000L,
+                force = true,
+            )
+            assertEquals(60, settleForce.totalPoints)
+            assertEquals(60, repo.data.value.availableBalance())
+
+            // 5. Dynamic user-created manual rule with dailyLimit = 1
+            val customRule = repo.saveRule(
+                RewardRule(
+                    id = "",
+                    name = "早起不摸手机",
+                    points = 25,
+                    triggerKind = RewardTriggerKind.MANUAL_ACTION,
+                    dailyLimit = 1,
+                ),
+            )
+            assertTrue(repo.triggerManualRule(customRule.id, today).isSuccess)
+            assertTrue(repo.triggerManualRule(customRule.id, today).isFailure) // daily limit reached
+            assertEquals(85, repo.data.value.availableBalance())
+
+            // 6. Redemption & refund
+            val coffee = repo.data.value.activeRewards().first { it.id == "reward_coffee" } // cost 80
+            val redeemed = repo.redeemReward(coffee.id, today).getOrThrow()
+            assertEquals(5, repo.data.value.availableBalance())
+            assertTrue(repo.redeemReward(coffee.id, today).isFailure) // insufficient balance
+            assertTrue(repo.revokeEntry(redeemed.id))
+            assertEquals(85, repo.data.value.availableBalance())
+
+            // 7. Dynamic custom TODO rule matching specific planId + RewardEngine.merge preserves both sides
+            val planRule = repo.saveRule(
+                RewardRule(
+                    id = "rule_custom_plan",
+                    name = "雅思专属加成",
+                    points = 18,
+                    triggerKind = RewardTriggerKind.TODO_COMPLETE,
+                    todoScope = TodoMatchScope.ANY,
+                    planId = "pl_ielts",
+                    usageMetric = PhoneUsageMetric.UNLOCKS_UNDER,
+                ),
+            )
+            val ieltsTodo = Todo(id = "t_ielts", text = "刷一套真题", planId = "pl_ielts")
+            val matched = RewardEngine.matchTodoRules(ieltsTodo, repo.data.value, today)
+            assertTrue(matched.any { it.id == planRule.id })
+
+            val remoteCopy = repo.data.value.copy(
+                rules = repo.data.value.rules.map {
+                    if (it.id == planRule.id) it.copy(points = 22, updatedAt = it.updatedAt + 1_000L) else it
+                },
+            )
+            val merged = RewardEngine.merge(repo.data.value, remoteCopy)
+            assertEquals(22, merged.rules.first { it.id == planRule.id }.points)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

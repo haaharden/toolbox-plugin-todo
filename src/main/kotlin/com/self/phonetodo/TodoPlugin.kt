@@ -777,13 +777,12 @@ private fun TodoPluginRoot(
             val awardedIds = award?.entries?.map { it.id }.orEmpty()
             val ptsSuffix = if (award != null && award.awarded) " · +${award.totalPoints} 分" else ""
             val undoBoth: () -> Unit = {
-                plugin.todoRepository.restoreTodo(prev)
-                if (awardedIds.isNotEmpty()) {
+                if (plugin.todoRepository.undoTodoToggle(res) && awardedIds.isNotEmpty()) {
                     plugin.rewardRepository.revokeEntries(awardedIds)
                 }
             }
             if (res.advancedNextAt != null) {
-                val tz = prev.reminder?.timeZone ?: settings.defaultTimeZone
+                val tz = res.advancedTodo?.reminder?.timeZone ?: settings.defaultTimeZone
                 val nextLabel = ReminderCalculator.formatIn(res.advancedNextAt, tz)
                 actionBanner = ActionBannerState(
                     id = System.nanoTime(),
@@ -1662,7 +1661,7 @@ private fun TodoPluginRoot(
                             planId = pId,
                         )
                     } else {
-                        plugin.todoRepository.updateTodo(
+                        val saved = plugin.todoRepository.updateTodo(
                             target.copy(
                                 text = text.trim(),
                                 categoryId = catId,
@@ -1674,6 +1673,11 @@ private fun TodoPluginRoot(
                                 planId = pId,
                             ),
                         )
+                        if (!saved) {
+                            showTodoEditor = false
+                            Toast.makeText(activity, "该待办已删除", Toast.LENGTH_SHORT).show()
+                            return@TodoEditorSheet
+                        }
                     }
                     if (closeSheet) {
                         showTodoEditor = false

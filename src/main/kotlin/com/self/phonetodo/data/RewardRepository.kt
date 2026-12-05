@@ -122,12 +122,12 @@ class RewardRepository internal constructor(private val dataDir: File) {
                     ruleId = rule.id,
                     dayKey = dayKey,
                     sourceKey = sk,
-                    createdAt = nowMs,
+                    createdAt = cur.ledger.nextAwardTimestamp(sk, nowMs),
                 )
             }
             if (newEntries.isEmpty()) return@mutate cur
             granted = newEntries
-            cur.copy(ledger = (newEntries + cur.ledger).take(600))
+            cur.copy(ledger = RewardEngine.normalizeLedger(newEntries + cur.ledger))
         }
         return RewardGrantResult(granted.sumOf { it.pointsDelta }, granted)
     }
@@ -148,7 +148,7 @@ class RewardRepository internal constructor(private val dataDir: File) {
             val nextLedger = cur.ledger.map { entry ->
                 if (entry.id in matchingIds) {
                     reversed += entry.pointsDelta
-                    entry.copy(revokedAt = nowMs)
+                    entry.revoke(nowMs)
                 } else {
                     entry
                 }
@@ -179,12 +179,12 @@ class RewardRepository internal constructor(private val dataDir: File) {
                     ruleId = rule.id,
                     dayKey = dayKey,
                     sourceKey = sk,
-                    createdAt = nowMs,
+                    createdAt = cur.ledger.nextAwardTimestamp(sk, nowMs),
                 )
             }
             if (newEntries.isEmpty()) return@mutate cur
             granted = newEntries
-            cur.copy(ledger = (newEntries + cur.ledger).take(600))
+            cur.copy(ledger = RewardEngine.normalizeLedger(newEntries + cur.ledger))
         }
         return RewardGrantResult(granted.sumOf { it.pointsDelta }, granted)
     }
@@ -206,7 +206,7 @@ class RewardRepository internal constructor(private val dataDir: File) {
                 ledger = cur.ledger.map { entry ->
                     if (entry.id in matchingIds) {
                         reversed += entry.pointsDelta
-                        entry.copy(revokedAt = nowMs)
+                        entry.revoke(nowMs)
                     } else {
                         entry
                     }
@@ -237,12 +237,12 @@ class RewardRepository internal constructor(private val dataDir: File) {
                     ruleId = rule.id,
                     dayKey = dayKey,
                     sourceKey = sk,
-                    createdAt = nowMs,
+                    createdAt = cur.ledger.nextAwardTimestamp(sk, nowMs),
                 )
             }
             if (newEntries.isEmpty()) return@mutate cur
             granted = newEntries
-            cur.copy(ledger = (newEntries + cur.ledger).take(600))
+            cur.copy(ledger = RewardEngine.normalizeLedger(newEntries + cur.ledger))
         }
         return RewardGrantResult(granted.sumOf { it.pointsDelta }, granted)
     }
@@ -263,7 +263,7 @@ class RewardRepository internal constructor(private val dataDir: File) {
                 ledger = cur.ledger.map { entry ->
                     if (entry.id in matchingIds) {
                         reversed += entry.pointsDelta
-                        entry.copy(revokedAt = nowMs)
+                        entry.revoke(nowMs)
                     } else {
                         entry
                     }
@@ -300,7 +300,7 @@ class RewardRepository internal constructor(private val dataDir: File) {
             val cleanedLedger = if (force) {
                 cur.ledger.map { e ->
                     if (e.revokedAt == null && e.sourceKey?.startsWith(usagePrefix) == true) {
-                        e.copy(revokedAt = nowMs)
+                        e.revoke(nowMs)
                     } else {
                         e
                     }
@@ -322,14 +322,14 @@ class RewardRepository internal constructor(private val dataDir: File) {
                     ruleId = rule.id,
                     dayKey = targetDayKey,
                     sourceKey = sk,
-                    createdAt = nowMs,
+                    createdAt = cleanedLedger.nextAwardTimestamp(sk, nowMs),
                 )
             }
             awardedTotal = newEntries.sumOf { it.pointsDelta }
             ruleNames = matched.map { it.name }
             val nextSettled = (cur.settledUsageDays + targetDayKey).distinct().sorted().takeLast(180)
             cur.copy(
-                ledger = (newEntries + cleanedLedger).take(600),
+                ledger = RewardEngine.normalizeLedger(newEntries + cleanedLedger),
                 settledUsageDays = nextSettled,
             )
         }
@@ -372,7 +372,7 @@ class RewardRepository internal constructor(private val dataDir: File) {
             dayKey = dayKey,
             createdAt = nowMs,
         )
-        mutate { c -> c.copy(ledger = (listOf(entry) + c.ledger).take(600)) }
+        mutate { c -> c.copy(ledger = RewardEngine.normalizeLedger(listOf(entry) + c.ledger)) }
         return Result.success(entry)
     }
 
@@ -395,7 +395,7 @@ class RewardRepository internal constructor(private val dataDir: File) {
             dayKey = dayKey,
             createdAt = nowMs,
         )
-        mutate { c -> c.copy(ledger = (listOf(entry) + c.ledger).take(600)) }
+        mutate { c -> c.copy(ledger = RewardEngine.normalizeLedger(listOf(entry) + c.ledger)) }
         return Result.success(entry)
     }
 
@@ -421,7 +421,7 @@ class RewardRepository internal constructor(private val dataDir: File) {
             dayKey = dayKey,
             createdAt = nowMs,
         )
-        mutate { c -> c.copy(ledger = (listOf(entry) + c.ledger).take(600)) }
+        mutate { c -> c.copy(ledger = RewardEngine.normalizeLedger(listOf(entry) + c.ledger)) }
         return Result.success(entry)
     }
 
@@ -431,7 +431,7 @@ class RewardRepository internal constructor(private val dataDir: File) {
             val next = cur.ledger.map { e ->
                 if (e.id == entryId && e.revokedAt == null) {
                     found = true
-                    e.copy(revokedAt = nowMs)
+                    e.revoke(nowMs)
                 } else {
                     e
                 }
@@ -449,7 +449,7 @@ class RewardRepository internal constructor(private val dataDir: File) {
             val next = cur.ledger.map { e ->
                 if (e.id in idSet && e.revokedAt == null) {
                     count++
-                    e.copy(revokedAt = nowMs)
+                    e.revoke(nowMs)
                 } else {
                     e
                 }
@@ -535,10 +535,25 @@ class RewardRepository internal constructor(private val dataDir: File) {
         }
     }
 
-    fun mergeFromSync(remoteMerged: RewardData, nowMs: Long = System.currentTimeMillis()): RewardData =
-        mutate(triggerSync = false) { cur ->
-            RewardEngine.merge(cur, remoteMerged, nowMs)
+    fun mergeFromSync(incoming: RewardData, nowMs: Long = System.currentTimeMillis()): RewardData {
+        val result = synchronized(lock) {
+            val current = _data.value
+            val merged = RewardEngine.merge(current, incoming, nowMs)
+            if (RewardEngine.isSemanticallyEqual(current, merged)) return current
+            writeAtomically(merged)
+            _data.value = merged
+            merged
         }
+        onDataMutated?.invoke(result, false)
+        return result
+    }
+
+    // Reserve revokedAt == createdAt for deduplication markers on source-linked entries.
+    private fun RewardLedgerEntry.revoke(nowMs: Long): RewardLedgerEntry =
+        copy(revokedAt = if (sourceKey == null || nowMs > createdAt) nowMs else createdAt + 1)
+
+    private fun List<RewardLedgerEntry>.nextAwardTimestamp(source: String, nowMs: Long): Long =
+        maxOf(nowMs, asSequence().filter { it.sourceKey == source }.mapNotNull { it.revokedAt }.maxOrNull() ?: nowMs)
 
     private fun newId(prefix: String): String =
         "${prefix}_${UUID.randomUUID().toString().replace("-", "").take(10)}"

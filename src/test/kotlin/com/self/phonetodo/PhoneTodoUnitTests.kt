@@ -307,11 +307,12 @@ class PhoneTodoUnitTests {
             val transport = object : GithubSyncManager.SyncTransport {
                 override fun verifyPrivateRepo(repo: String, token: String) = Unit
 
-                override fun fetchRemoteFile(repo: String, token: String): GithubSyncManager.RemoteFile {
-                    return GithubSyncManager.RemoteFile(sha = remoteSha, data = remoteState)
+                override fun fetchRemoteFile(repo: String, token: String, path: String): GithubSyncManager.RemoteFile {
+                    val json = todoRepo.json.encodeToString(TodoData.serializer(), remoteState!!)
+                    return GithubSyncManager.RemoteFile(sha = remoteSha, rawText = json)
                 }
 
-                override fun putRemoteFile(repo: String, token: String, content: String, sha: String?) {
+                override fun putRemoteFile(repo: String, token: String, path: String, content: String, sha: String?) {
                     putCalls++
                     if (!injectedDuringUpload) {
                         injectedDuringUpload = true
@@ -323,14 +324,14 @@ class PhoneTodoUnitTests {
                 }
             }
 
-            val uploaded = GithubSyncManager.runSyncLoop(
+            val report = GithubSyncManager.syncFiles(
                 repo = "haaharden/todo-sync",
                 token = "tok",
                 todoRepository = todoRepo,
                 transport = transport,
             )
 
-            assertTrue(uploaded)
+            assertTrue(report.uploaded)
             assertEquals(2, putCalls)
             val localTexts = todoRepo.data.value.activeTodos().map { it.text }.toSet()
             val remoteTexts = remoteState!!.activeTodos().map { it.text }.toSet()
@@ -359,15 +360,15 @@ class PhoneTodoUnitTests {
                     error("安全拦截：仓库不是私有仓库")
                 }
 
-                override fun fetchRemoteFile(repo: String, token: String): GithubSyncManager.RemoteFile? = null
+                override fun fetchRemoteFile(repo: String, token: String, path: String): GithubSyncManager.RemoteFile? = null
 
-                override fun putRemoteFile(repo: String, token: String, content: String, sha: String?) {
+                override fun putRemoteFile(repo: String, token: String, path: String, content: String, sha: String?) {
                     putAttempted = true
                 }
             }
 
             try {
-                GithubSyncManager.runSyncLoop("haaharden/public-repo", "tok", repo, transport)
+                GithubSyncManager.syncFiles("haaharden/public-repo", "tok", repo, transport)
                 fail("Expected public repo upload to be rejected")
             } catch (e: IllegalStateException) {
                 assertTrue(e.message.orEmpty().contains("私有仓库"))

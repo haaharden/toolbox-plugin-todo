@@ -17,9 +17,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -38,7 +44,7 @@ import java.util.concurrent.TimeUnit
  * - Strictly enforces that the target repository is private (`private == true`) before connecting or uploading.
  * - Re-merges against the latest local state inside TodoRepository's lock after every upload and loops if
  *   the user edited a todo while the HTTP request was in flight (zero lost updates).
- * - Shares the exact v3 TodoData JSON + LWW/tombstone merge contract with Windows DeskTodo.
+ * - Syncs the four cloud documents independently when one contains undecodable data.
  */
 class GithubSyncManager(
     private val todoRepository: TodoRepository,
@@ -47,23 +53,17 @@ class GithubSyncManager(
     private val thoughtRepository: ThoughtRepository? = null,
     private val journalRepository: JournalRepository? = null,
 ) {
-    internal data class RemoteFile(
-        val sha: String,
-        val data: TodoData?,
-    )
-
-    private data class RemoteRawFile(
-        val sha: String,
-        val rawText: String,
-    )
+    internal data class RemoteFile(val sha: String, val rawText: String)
 
     internal class ShaConflictException(msg: String) : Exception(msg)
 
     internal interface SyncTransport {
         fun verifyPrivateRepo(repo: String, token: String)
-        fun fetchRemoteFile(repo: String, token: String): RemoteFile?
-        fun putRemoteFile(repo: String, token: String, content: String, sha: String?)
+        fun fetchRemoteFile(repo: String, token: String, path: String): RemoteFile?
+        fun putRemoteFile(repo: String, token: String, path: String, content: String, sha: String?)
     }
+
+    internal data class SyncReport(val uploaded: Boolean, val skippedFiles: List<String>)
 
     companion object {
         const val SYNC_FILE_PATH = "sync-data.json"
@@ -71,7 +71,8 @@ class GithubSyncManager(
         const val THOUGHTS_SYNC_FILE_PATH = "thoughts.json"
         const val JOURNALS_SYNC_FILE_PATH = "journals.json"
         private val REPO_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
-        private val metaJson = Json { ignoreUnknownKeys = true }
+        private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        private val timestampedCollections = setOf("todos", "habits", "memos", "plans", "thoughts", "entries", "rules", "rewards", "ledger")
 
         fun normalizeRepo(raw: String): String? {
             val cleaned = raw.trim()
@@ -88,63 +89,134 @@ class GithubSyncManager(
 
         /** Parses GitHub `/repos/{owner}/{repo}` JSON body and returns whether `"private"` is true. */
         fun parseRepoIsPrivate(responseBody: String): Boolean? = runCatching {
-            metaJson.parseToJsonElement(responseBody).jsonObject["private"]?.jsonPrimitive?.booleanOrNull
+            json.parseToJsonElement(responseBody).jsonObject["private"]?.jsonPrimitive?.booleanOrNull
         }.getOrNull()
 
-        /**
-         * Core conflict-safe sync loop (extracted for direct regression testing):
-         * 1. Fetch remote & merge against local snapshot.
-         * 2. Verify repository is still private before uploading; retry on SHA conflict.
-         * 3. Atomically re-merge with the LATEST local state inside TodoRepository's lock.
-         * 4. If new local edits arrived during the HTTP upload, perform another round so nothing is lost or stranded.
-         */
-        internal fun runSyncLoop(
+        internal fun syncFiles(
             repo: String,
             token: String,
             todoRepository: TodoRepository,
             transport: SyncTransport,
-            maxRounds: Int = 3,
-        ): Boolean {
-            var uploadedAny = false
-            for (round in 0 until maxRounds) {
-                val remoteFile = transport.fetchRemoteFile(repo, token)
-                val localSnapshot = todoRepository.data.value
-                val remoteData = remoteFile?.data
+            rewardRepository: RewardRepository? = null,
+            thoughtRepository: ThoughtRepository? = null,
+            journalRepository: JournalRepository? = null,
+        ): SyncReport {
+            val run = SyncRun(repo, token, transport)
+            run.sync(
+                SYNC_FILE_PATH, TodoData.serializer(), TodoData(), { todoRepository.data.value },
+                SyncMerger::merge, todoRepository::mergeFromSync, SyncMerger::isSemanticallyEqual, createEmpty = true,
+            )
+            thoughtRepository?.let {
+                run.sync(
+                    THOUGHTS_SYNC_FILE_PATH, ThoughtData.serializer(), ThoughtData(), { it.data.value },
+                    ThoughtEngine::merge, it::mergeFromSync, ThoughtEngine::isSemanticallyEqual,
+                )
+            }
+            journalRepository?.let {
+                run.sync(
+                    JOURNALS_SYNC_FILE_PATH, JournalData.serializer(), JournalData(), { it.data.value },
+                    JournalEngine::merge, it::mergeFromSync, JournalEngine::isSemanticallyEqual,
+                )
+            }
+            rewardRepository?.let {
+                run.sync(
+                    REWARDS_SYNC_FILE_PATH, RewardData.serializer(), RewardData(), { it.data.value },
+                    RewardEngine::merge, it::mergeFromSync, RewardEngine::isSemanticallyEqual, createEmpty = true,
+                )
+            }
+            return run.report()
+        }
 
-                val merged = if (remoteData != null) {
-                    SyncMerger.merge(localSnapshot, remoteData)
-                } else {
-                    localSnapshot
+        private fun <T> decodeRemote(raw: JsonObject, serializer: KSerializer<T>, empty: T): T {
+            val maxVersion = json.encodeToJsonElement(serializer, empty).jsonObject.getValue("version").jsonPrimitive.intOrNull!!
+            raw["version"]?.let {
+                val version = it.jsonPrimitive
+                require(!version.isString && (version.intOrNull ?: 0) in 1..maxVersion) { "Unsupported document version" }
+            }
+            // Older writers can omit createdAt. Never assign the current time during a cloud read.
+            val normalized = raw.mapValues { (key, value) ->
+                if (key !in timestampedCollections || value !is JsonArray) return@mapValues value
+                JsonArray(value.map { entry ->
+                    if (entry is JsonObject && "createdAt" !in entry) JsonObject(entry + ("createdAt" to JsonPrimitive(0)))
+                    else entry
+                })
+            }
+            return json.decodeFromJsonElement(serializer, JsonObject(normalized))
+        }
+
+        private fun preserveRemoteFields(encoded: JsonElement, remote: JsonElement?): JsonElement = when (encoded) {
+            is JsonObject -> {
+                val original = (remote as? JsonObject).orEmpty()
+                JsonObject(original + encoded.mapValues { (key, value) ->
+                    when (key) {
+                        "checkUpdatedAt" -> value
+                        "collapsed", "inboxCollapsed" -> original[key] ?: JsonPrimitive(false)
+                        else -> preserveRemoteFields(value, original[key])
+                    }
+                })
+            }
+            is JsonArray -> {
+                val byId = (remote as? JsonArray).orEmpty().filterIsInstance<JsonObject>().associateBy { it["id"] }
+                JsonArray(encoded.map { item ->
+                    if (item is JsonObject) preserveRemoteFields(item, byId[item["id"]]) else item
+                })
+            }
+            else -> encoded
+        }
+    }
+
+    private class SyncRun(private val repo: String, private val token: String, private val transport: SyncTransport) {
+        private var uploaded = false
+        private val skippedFiles = mutableListOf<String>()
+
+        fun report(): SyncReport = SyncReport(uploaded, skippedFiles.toList())
+
+        fun <T> sync(
+            path: String,
+            serializer: KSerializer<T>,
+            empty: T,
+            snapshot: () -> T,
+            merge: (T, T, Long) -> T,
+            applyRemote: (T, Long) -> T,
+            equal: (T, T) -> Boolean,
+            createEmpty: Boolean = false,
+        ) {
+            repeat(3) { round ->
+                val file: RemoteFile?
+                val raw: JsonObject?
+                val remote: T
+                try {
+                    file = transport.fetchRemoteFile(repo, token, path)
+                    raw = file?.let {
+                        require(it.sha.isNotBlank()) { "Missing cloud document SHA" }
+                        json.parseToJsonElement(it.rawText).jsonObject
+                    }
+                    remote = if (raw == null) empty else decodeRemote(raw, serializer, empty)
+                } catch (_: IllegalArgumentException) {
+                    skippedFiles.add(path)
+                    return
                 }
-
-                val remoteUnchanged = remoteData != null && isSemanticallyEqual(merged, remoteData)
-                if (!remoteUnchanged) {
-                    // Always verify privacy right before uploading personal todo contents
+                val now = System.currentTimeMillis()
+                val merged = merge(snapshot(), remote, now)
+                if ((file == null && createEmpty) || !equal(merged, remote)) {
                     transport.verifyPrivateRepo(repo, token)
-                    val serialized = todoRepository.json.encodeToString(TodoData.serializer(), merged)
+                    val encoded = json.encodeToJsonElement(serializer, merged)
+                    val content = preserveRemoteFields(encoded, raw).toString()
                     try {
-                        transport.putRemoteFile(repo, token, serialized, remoteFile?.sha)
-                        uploadedAny = true
+                        transport.putRemoteFile(repo, token, path, content, file?.sha)
+                        uploaded = true
                     } catch (e: ShaConflictException) {
-                        if (round == maxRounds - 1) throw e
-                        continue
+                        if (round == 2) throw e
+                        return@repeat
                     }
                 }
-
-                // Atomically merge against whatever local state exists RIGHT NOW (never clobber concurrent edits!)
-                val postLocal = todoRepository.mergeFromSync(merged)
-
-                // If user mutated a todo while the HTTP request was in flight, run one more round to push it too
-                if (isSemanticallyEqual(postLocal, merged)) {
-                    return uploadedAny
-                }
+                // Use the original remote snapshot to retain cancellation evidence even when the merge prunes its log.
+                if (equal(applyRemote(remote, now), merged)) return
             }
-            return uploadedAny
         }
     }
 
     private val syncMutex = Mutex()
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -153,9 +225,9 @@ class GithubSyncManager(
 
     private val httpTransport = object : SyncTransport {
         override fun verifyPrivateRepo(repo: String, token: String) = verifyRepoAccess(repo, token)
-        override fun fetchRemoteFile(repo: String, token: String): RemoteFile? = this@GithubSyncManager.fetchRemoteFile(repo, token)
-        override fun putRemoteFile(repo: String, token: String, content: String, sha: String?) =
-            this@GithubSyncManager.putRemoteFile(repo, token, content, sha)
+        override fun fetchRemoteFile(repo: String, token: String, path: String): RemoteFile? = fetchRemoteRawFile(repo, token, path)
+        override fun putRemoteFile(repo: String, token: String, path: String, content: String, sha: String?) =
+            putRemoteFileAtPath(repo, token, path, content, sha)
     }
 
     suspend fun connectAndSync(rawRepo: String, rawToken: String): Result<String> {
@@ -208,25 +280,15 @@ class GithubSyncManager(
                     return@runCatching "未启用 GitHub 同步"
                 }
 
-                val uploadedTodo = runSyncLoop(
-                    repo = repo,
-                    token = token,
-                    todoRepository = todoRepository,
-                    transport = httpTransport,
+                val report = syncFiles(
+                    repo, token, todoRepository, httpTransport, rewardRepository, thoughtRepository, journalRepository,
                 )
-                val uploadedRewards = rewardRepository?.let { rRepo ->
-                    syncRewardsFile(repo, token, rRepo)
-                } ?: false
-                val uploadedThoughts = thoughtRepository?.let { tRepo ->
-                    syncThoughtsFile(repo, token, tRepo)
-                } ?: false
-                val uploadedJournals = journalRepository?.let { jRepo ->
-                    syncJournalsFile(repo, token, jRepo)
-                } ?: false
-                val uploaded = uploadedTodo || uploadedRewards || uploadedThoughts || uploadedJournals
-
                 val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-                val statusMsg = if (uploaded) "同步成功 ($timeStr)" else "已是最新 ($timeStr)"
+                val statusMsg = when {
+                    report.skippedFiles.isNotEmpty() -> "同步警告：已跳过无法解码的云文件 ${report.skippedFiles.joinToString()} ($timeStr)"
+                    report.uploaded -> "同步成功 ($timeStr)"
+                    else -> "已是最新 ($timeStr)"
+                }
                 val now = System.currentTimeMillis()
                 settingsRepository.update {
                     it.copy(
@@ -270,131 +332,7 @@ class GithubSyncManager(
         }
     }
 
-    private fun syncRewardsFile(
-        repo: String,
-        token: String,
-        rRepo: RewardRepository,
-        maxRounds: Int = 3,
-    ): Boolean {
-        var uploadedAny = false
-        for (round in 0 until maxRounds) {
-            val remoteRaw = fetchRemoteRawFile(repo, token, REWARDS_SYNC_FILE_PATH)
-            val remoteData = remoteRaw?.rawText?.takeIf { it.isNotBlank() }?.let {
-                runCatching { rRepo.json.decodeFromString<RewardData>(it) }.getOrNull()
-            }
-            val localSnapshot = rRepo.data.value
-            val merged = if (remoteData != null) {
-                RewardEngine.merge(localSnapshot, remoteData)
-            } else {
-                localSnapshot
-            }
-            val remoteUnchanged = remoteData != null && RewardEngine.isSemanticallyEqual(merged, remoteData)
-            if (!remoteUnchanged) {
-                verifyRepoAccess(repo, token)
-                val serialized = rRepo.json.encodeToString(RewardData.serializer(), merged)
-                try {
-                    putRemoteFileAtPath(repo, token, REWARDS_SYNC_FILE_PATH, serialized, remoteRaw?.sha)
-                    uploadedAny = true
-                } catch (e: ShaConflictException) {
-                    if (round == maxRounds - 1) throw e
-                    continue
-                }
-            }
-            val postLocal = rRepo.mergeFromSync(merged)
-            if (RewardEngine.isSemanticallyEqual(postLocal, merged)) {
-                return uploadedAny
-            }
-        }
-        return uploadedAny
-    }
-
-    private fun syncThoughtsFile(
-        repo: String,
-        token: String,
-        tRepo: ThoughtRepository,
-        maxRounds: Int = 3,
-    ): Boolean {
-        var uploadedAny = false
-        for (round in 0 until maxRounds) {
-            val remoteRaw = fetchRemoteRawFile(repo, token, THOUGHTS_SYNC_FILE_PATH)
-            val remoteData = remoteRaw?.rawText?.takeIf { it.isNotBlank() }?.let {
-                runCatching { tRepo.json.decodeFromString<ThoughtData>(it) }.getOrNull()
-            }
-            val localSnapshot = tRepo.data.value
-            val merged = if (remoteData != null) {
-                ThoughtEngine.merge(localSnapshot, remoteData)
-            } else {
-                localSnapshot
-            }
-            val remoteUnchanged = (remoteData == null && merged.thoughts.isEmpty()) ||
-                (remoteData != null && ThoughtEngine.isSemanticallyEqual(merged, remoteData))
-            if (!remoteUnchanged) {
-                verifyRepoAccess(repo, token)
-                val serialized = tRepo.json.encodeToString(ThoughtData.serializer(), merged)
-                try {
-                    putRemoteFileAtPath(repo, token, THOUGHTS_SYNC_FILE_PATH, serialized, remoteRaw?.sha)
-                    uploadedAny = true
-                } catch (e: ShaConflictException) {
-                    if (round == maxRounds - 1) throw e
-                    continue
-                }
-            }
-            val postLocal = tRepo.mergeFromSync(merged)
-            if (ThoughtEngine.isSemanticallyEqual(postLocal, merged)) {
-                return uploadedAny
-            }
-        }
-        return uploadedAny
-    }
-
-    private fun syncJournalsFile(
-        repo: String,
-        token: String,
-        jRepo: JournalRepository,
-        maxRounds: Int = 3,
-    ): Boolean {
-        var uploadedAny = false
-        for (round in 0 until maxRounds) {
-            val remoteRaw = fetchRemoteRawFile(repo, token, JOURNALS_SYNC_FILE_PATH)
-            val remoteData = remoteRaw?.rawText?.takeIf { it.isNotBlank() }?.let {
-                runCatching { jRepo.json.decodeFromString<JournalData>(it) }.getOrNull()
-            }
-            val localSnapshot = jRepo.data.value
-            val merged = if (remoteData != null) {
-                JournalEngine.merge(localSnapshot, remoteData)
-            } else {
-                localSnapshot
-            }
-            val remoteUnchanged = (remoteData == null && merged.entries.isEmpty()) ||
-                (remoteData != null && JournalEngine.isSemanticallyEqual(merged, remoteData))
-            if (!remoteUnchanged) {
-                verifyRepoAccess(repo, token)
-                val serialized = jRepo.json.encodeToString(JournalData.serializer(), merged)
-                try {
-                    putRemoteFileAtPath(repo, token, JOURNALS_SYNC_FILE_PATH, serialized, remoteRaw?.sha)
-                    uploadedAny = true
-                } catch (e: ShaConflictException) {
-                    if (round == maxRounds - 1) throw e
-                    continue
-                }
-            }
-            val postLocal = jRepo.mergeFromSync(merged)
-            if (JournalEngine.isSemanticallyEqual(postLocal, merged)) {
-                return uploadedAny
-            }
-        }
-        return uploadedAny
-    }
-
-    private fun fetchRemoteFile(repo: String, token: String): RemoteFile? {
-        val raw = fetchRemoteRawFile(repo, token, SYNC_FILE_PATH) ?: return null
-        val parsed = raw.rawText.takeIf { it.isNotBlank() }?.let {
-            todoRepository.json.decodeFromString<TodoData>(it)
-        }
-        return RemoteFile(sha = raw.sha, data = parsed)
-    }
-
-    private fun fetchRemoteRawFile(repo: String, token: String, path: String): RemoteRawFile? {
+    private fun fetchRemoteRawFile(repo: String, token: String, path: String): RemoteFile? {
         val req = baseRequest("https://api.github.com/repos/$repo/contents/$path", token)
             .get()
             .build()
@@ -419,7 +357,7 @@ class GithubSyncManager(
                 val downloadUrl = obj["download_url"]?.jsonPrimitive?.content.orEmpty()
                 if (downloadUrl.isNotBlank()) downloadRawUrl(downloadUrl, token) else ""
             }
-            return RemoteRawFile(sha = sha, rawText = rawJson)
+            return RemoteFile(sha = sha, rawText = rawJson)
         }
     }
 
@@ -429,10 +367,6 @@ class GithubSyncManager(
             if (!resp.isSuccessful) error("下载云端大文件失败 (${resp.code})")
             return resp.body?.string().orEmpty()
         }
-    }
-
-    private fun putRemoteFile(repo: String, token: String, content: String, sha: String?) {
-        putRemoteFileAtPath(repo, token, SYNC_FILE_PATH, content, sha)
     }
 
     private fun putRemoteFileAtPath(repo: String, token: String, path: String, content: String, sha: String?) {

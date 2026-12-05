@@ -18,3 +18,7 @@ toolboxPlugin {
 dependencies {
   implementation(libs.okhttp)
 }
+
+tasks.withType<Test>().configureEach {
+  inputs.dir(layout.projectDirectory.dir("contract/golden")).withPathSensitivity(PathSensitivity.RELATIVE)
+}

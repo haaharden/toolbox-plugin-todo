@@ -9,7 +9,7 @@ android {
 toolboxPlugin {
   id = "todo"
   name = "待办与规划"
-  version = "1.3.1"
+  version = "1.3.2"
   entryClass = "com.self.phonetodo.TodoPlugin"
   minHostApi = 1
   githubRepo = "haaharden/toolbox-plugin-todo"
@@ -17,7 +17,7 @@ toolboxPlugin {
 
 dependencies {
   implementation(libs.okhttp)
-  implementation("com.google.code.gson:gson:2.11.0")
+  pluginBundled("com.google.code.gson:gson:2.11.0")
 }
 
 tasks.withType<Test>().configureEach {

@@ -17,4 +17,9 @@ toolboxPlugin {
 
 dependencies {
   implementation(libs.okhttp)
+  implementation("com.google.code.gson:gson:2.11.0")
+}
+
+tasks.withType<Test>().configureEach {
+  inputs.dir(layout.projectDirectory.dir("contract/golden")).withPathSensitivity(PathSensitivity.RELATIVE)
 }

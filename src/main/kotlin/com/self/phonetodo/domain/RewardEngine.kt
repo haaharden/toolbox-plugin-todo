@@ -14,7 +14,6 @@ import com.self.phonetodo.model.TodayUsageRewardPreview
 import com.self.phonetodo.model.Todo
 import com.self.phonetodo.model.TodoMatchScope
 import com.self.phonetodo.model.UsageMetricProgress
-import java.util.TreeSet
 
 /**
  * Pure, deterministic ADHD-friendly reward rule evaluator & sync merger.
@@ -22,8 +21,18 @@ import java.util.TreeSet
  */
 object RewardEngine {
 
-    private const val TOMBSTONE_TTL_MS = 30L * 86_400_000L
     private const val LEDGER_MAX_ENTRIES = 600
+    private val ruleOrder = syncRecordOrder(RewardRule.serializer(), RewardRule::deletedAt) {
+        maxOf(it.createdAt, it.updatedAt, it.deletedAt ?: 0L)
+    }
+    private val rewardOrder = syncRecordOrder(RewardItem.serializer(), RewardItem::deletedAt) {
+        maxOf(it.createdAt, it.updatedAt, it.deletedAt ?: 0L)
+    }
+    private val ledgerOrder = compareBy(RewardLedgerEntry::createdAt).thenBy(RewardLedgerEntry::id)
+    private val ledgerOutputOrder = compareByDescending(RewardLedgerEntry::createdAt).thenBy(RewardLedgerEntry::id)
+    private val ledgerPayloadOrder = compareBy(RewardLedgerEntry::createdAt).thenComparator { a, b ->
+        compareSyncPayload(a.copy(revokedAt = null), b.copy(revokedAt = null), RewardLedgerEntry.serializer())
+    }
 
     fun defaultRewardData(nowMs: Long = System.currentTimeMillis()): RewardData = RewardData(
         version = REWARD_DATA_VERSION,
@@ -421,74 +430,50 @@ object RewardEngine {
         )
     }
 
-    fun isSemanticallyEqual(a: RewardData, b: RewardData): Boolean =
-        a.rules == b.rules &&
-            a.rewards == b.rewards &&
-            a.ledger == b.ledger &&
-            a.settledUsageDays.toSet() == b.settledUsageDays.toSet()
+    fun isSemanticallyEqual(a: RewardData, b: RewardData): Boolean = a == b
 
-    fun merge(
-        local: RewardData,
-        remote: RewardData,
-        nowMs: Long = System.currentTimeMillis(),
-    ): RewardData {
-        val cutoff = nowMs - TOMBSTONE_TTL_MS
-
-        val ruleMap = LinkedHashMap<String, RewardRule>()
-        local.rules.forEach { ruleMap[it.id] = it }
-        remote.rules.forEach { r ->
-            val l = ruleMap[r.id]
-            if (l == null || maxOf(r.updatedAt, r.deletedAt ?: 0L) > maxOf(l.updatedAt, l.deletedAt ?: 0L)) {
-                ruleMap[r.id] = r
-            }
-        }
-        val mergedRules = ruleMap.values
-            .filter { it.deletedAt == null || it.deletedAt >= cutoff }
-            .sortedBy { it.createdAt }
-
-        val rewardMap = LinkedHashMap<String, RewardItem>()
-        local.rewards.forEach { rewardMap[it.id] = it }
-        remote.rewards.forEach { r ->
-            val l = rewardMap[r.id]
-            if (l == null || maxOf(r.updatedAt, r.deletedAt ?: 0L) > maxOf(l.updatedAt, l.deletedAt ?: 0L)) {
-                rewardMap[r.id] = r
-            }
-        }
-        val mergedRewards = rewardMap.values
-            .filter { it.deletedAt == null || it.deletedAt >= cutoff }
-            .sortedBy { it.createdAt }
-
-        val ledgerMap = LinkedHashMap<String, RewardLedgerEntry>()
-        local.ledger.forEach { ledgerMap[it.id] = it }
-        remote.ledger.forEach { r ->
-            val l = ledgerMap[r.id]
-            if (l == null) {
-                ledgerMap[r.id] = r
-            } else {
-                val mergedRevoked = listOfNotNull(l.revokedAt, r.revokedAt).maxOrNull()
-                ledgerMap[r.id] = if (r.createdAt > l.createdAt) {
-                    r.copy(revokedAt = mergedRevoked)
-                } else {
-                    l.copy(revokedAt = mergedRevoked)
-                }
-            }
-        }
-        val mergedLedger = ledgerMap.values
-            .sortedByDescending { it.createdAt }
-            .take(LEDGER_MAX_ENTRIES)
-
-        val settled = TreeSet<String>().apply {
-            addAll(local.settledUsageDays)
-            addAll(remote.settledUsageDays)
-        }.toList().takeLast(180)
-
+    fun merge(local: RewardData, remote: RewardData, nowMs: Long = System.currentTimeMillis()): RewardData {
+        val cutoff = nowMs - SyncMerger.TOMBSTONE_TTL_MS
         return RewardData(
             version = REWARD_DATA_VERSION,
-            rules = mergedRules,
-            rewards = mergedRewards,
-            ledger = mergedLedger,
-            settledUsageDays = settled,
+            rules = mergeSyncRecords(local.rules, remote.rules, RewardRule::id, RewardRule::deletedAt, cutoff, ruleOrder)
+                .sortedWith(compareBy(RewardRule::createdAt).thenBy(RewardRule::id)),
+            rewards = mergeSyncRecords(local.rewards, remote.rewards, RewardItem::id, RewardItem::deletedAt, cutoff, rewardOrder)
+                .sortedWith(compareBy(RewardItem::createdAt).thenBy(RewardItem::id)),
+            ledger = normalizeLedger(local.ledger + remote.ledger),
+            settledUsageDays = (local.settledUsageDays + remote.settledUsageDays).distinct().sorted().takeLast(180),
         )
+    }
+
+    fun normalizeLedger(entries: List<RewardLedgerEntry>): List<RewardLedgerEntry> {
+        val byId = entries.groupBy { it.id }.values.map { versions ->
+            val winner = versions.maxWith(ledgerPayloadOrder)
+            val revokedAt = versions.mapNotNull { entry ->
+                entry.revokedAt?.takeIf { entry.sourceKey == null || it != entry.createdAt }
+            }.maxOrNull()
+            winner.copy(revokedAt = revokedAt)
+        }
+        val undoBySource = mutableMapOf<String, Long>()
+        for (entry in byId) {
+            val source = entry.sourceKey ?: continue
+            val revokedAt = entry.revokedAt ?: continue
+            // Only a revocation later than creation can propagate to other IDs.
+            if (revokedAt > entry.createdAt) undoBySource.merge(source, revokedAt, ::maxOf)
+        }
+        val retained = byId.sortedWith(ledgerOutputOrder).take(LEDGER_MAX_ENTRIES)
+        val activeSources = mutableSetOf<String>()
+        return retained.sortedWith(ledgerOrder).map { entry ->
+            val source = entry.sourceKey
+            if (source == null) return@map entry
+            val undo = undoBySource[source]
+            val revokedAt = entry.revokedAt
+            when {
+                undo != null && entry.createdAt < undo -> entry.copy(revokedAt = undo)
+                revokedAt != null && revokedAt != entry.createdAt -> entry
+                activeSources.add(source) -> entry.copy(revokedAt = null)
+                else -> entry.copy(revokedAt = entry.createdAt)
+            }
+        }.sortedWith(ledgerOutputOrder)
     }
 
     fun todoSourceKey(todoId: String, dayKey: String, ruleId: String): String =

@@ -498,12 +498,7 @@ class TodoPlugin : ToolboxPlugin, PhoneTodoRuntimeHost {
     override fun toggleTodoDone(todoId: String) {
         if (!activatedFlag) return
         val res = todoRepository.toggleTodoDone(todoId) ?: return
-        val todayKey = PlannerEngine.todayDayKey()
-        if (!res.previous.done || res.advancedNextAt != null) {
-            rewardRepository.awardForTodoCompleted(res.previous, todayKey)
-        } else {
-            rewardRepository.revokeForTodoUncompleted(res.previous.id)
-        }
+        rewardRepository.applyTodoToggle(res, PlannerEngine.todayDayKey())
     }
 
     override fun snoozeReminder(todoId: String, minutes: Long) {
@@ -767,23 +762,16 @@ private fun TodoPluginRoot(
         val res = plugin.todoRepository.toggleTodoDone(id)
         if (res != null) {
             val prev = res.previous
-            val completedNow = !prev.done || res.advancedNextAt != null
-            val award = if (completedNow) {
-                plugin.rewardRepository.awardForTodoCompleted(prev, todayKey)
-            } else {
-                plugin.rewardRepository.revokeForTodoUncompleted(prev.id)
-                null
-            }
-            val awardedIds = award?.entries?.map { it.id }.orEmpty()
-            val ptsSuffix = if (award != null && award.awarded) " · +${award.totalPoints} 分" else ""
+            val award = plugin.rewardRepository.applyTodoToggle(res, todayKey)
+            val awardedIds = award.entries.map { it.id }
+            val ptsSuffix = if (award.awarded) " · +${award.totalPoints} 分" else ""
             val undoBoth: () -> Unit = {
-                plugin.todoRepository.restoreTodo(prev)
-                if (awardedIds.isNotEmpty()) {
+                if (plugin.todoRepository.undoTodoToggle(res) && awardedIds.isNotEmpty()) {
                     plugin.rewardRepository.revokeEntries(awardedIds)
                 }
             }
             if (res.advancedNextAt != null) {
-                val tz = prev.reminder?.timeZone ?: settings.defaultTimeZone
+                val tz = res.advancedTodo?.reminder?.timeZone ?: settings.defaultTimeZone
                 val nextLabel = ReminderCalculator.formatIn(res.advancedNextAt, tz)
                 actionBanner = ActionBannerState(
                     id = System.nanoTime(),
@@ -1662,7 +1650,7 @@ private fun TodoPluginRoot(
                             planId = pId,
                         )
                     } else {
-                        plugin.todoRepository.updateTodo(
+                        val saved = plugin.todoRepository.updateTodo(
                             target.copy(
                                 text = text.trim(),
                                 categoryId = catId,
@@ -1674,6 +1662,11 @@ private fun TodoPluginRoot(
                                 planId = pId,
                             ),
                         )
+                        if (!saved) {
+                            showTodoEditor = false
+                            Toast.makeText(activity, "该待办已删除", Toast.LENGTH_SHORT).show()
+                            return@TodoEditorSheet
+                        }
                     }
                     if (closeSheet) {
                         showTodoEditor = false
@@ -1687,12 +1680,13 @@ private fun TodoPluginRoot(
                         val deleted = plugin.todoRepository.deleteTodo(target.id)
                         showTodoEditor = false
                         if (deleted != null) {
-                            val label = deleted.text.take(14) + if (deleted.text.length > 14) "…" else ""
+                            val text = deleted.previous.text
+                            val label = text.take(14) + if (text.length > 14) "…" else ""
                             actionBanner = ActionBannerState(
                                 id = System.nanoTime(),
                                 message = "已删除「$label」",
                                 actionLabel = "撤销",
-                                onAction = { plugin.todoRepository.restoreTodo(deleted) },
+                                onAction = { plugin.todoRepository.undoTodoChange(deleted) },
                             )
                         }
                     }
@@ -1702,12 +1696,13 @@ private fun TodoPluginRoot(
                         val finished = plugin.todoRepository.finishTodoPermanently(target.id)
                         showTodoEditor = false
                         if (finished != null) {
-                            val label = finished.text.take(14) + if (finished.text.length > 14) "…" else ""
+                            val text = finished.previous.text
+                            val label = text.take(14) + if (text.length > 14) "…" else ""
                             actionBanner = ActionBannerState(
                                 id = System.nanoTime(),
                                 message = "已结束重复「$label」",
                                 actionLabel = "撤销",
-                                onAction = { plugin.todoRepository.restoreTodo(finished) },
+                                onAction = { plugin.todoRepository.undoTodoChange(finished) },
                             )
                         }
                     }

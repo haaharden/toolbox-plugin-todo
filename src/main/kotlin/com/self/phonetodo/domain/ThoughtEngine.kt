@@ -11,7 +11,10 @@ import java.time.ZoneId
  */
 object ThoughtEngine {
 
-    const val TOMBSTONE_TTL_MS = 30L * 86_400_000L
+    const val TOMBSTONE_TTL_MS = SyncMerger.TOMBSTONE_TTL_MS
+    private val recordOrder = syncRecordOrder(Thought.serializer(), Thought::deletedAt) {
+        maxOf(it.createdAt, it.updatedAt, it.deletedAt ?: 0L)
+    }
 
     private val DIVIDER_LINE_REGEX = Regex("""^[—\-=·\s]{2,}.*[—\-=·\s]{2,}$""")
 
@@ -77,11 +80,7 @@ object ThoughtEngine {
         return nextText to nextCursor
     }
 
-    /** Order-insensitive semantic equality for sync loop termination. */
-    fun isSemanticallyEqual(a: ThoughtData, b: ThoughtData): Boolean {
-        if (a.thoughts.size != b.thoughts.size) return false
-        return a.thoughts.associateBy { it.id } == b.thoughts.associateBy { it.id }
-    }
+    fun isSemanticallyEqual(a: ThoughtData, b: ThoughtData): Boolean = a == b
 
     /** Deterministic per-item LWW + deletedAt tombstone merge with 30-day pruning. */
     fun merge(
@@ -89,32 +88,9 @@ object ThoughtEngine {
         remote: ThoughtData,
         nowMs: Long = System.currentTimeMillis(),
     ): ThoughtData {
-        val cutoff = nowMs - TOMBSTONE_TTL_MS
-        val byId = LinkedHashMap<String, Thought>()
-        for (item in local.thoughts) {
-            byId[item.id] = item
-        }
-        for (remoteItem in remote.thoughts) {
-            val localItem = byId[remoteItem.id]
-            if (localItem == null) {
-                byId[remoteItem.id] = remoteItem
-            } else {
-                val lTime = maxOf(localItem.updatedAt, localItem.deletedAt ?: 0L, localItem.createdAt)
-                val rTime = maxOf(remoteItem.updatedAt, remoteItem.deletedAt ?: 0L, remoteItem.createdAt)
-                byId[remoteItem.id] = if (rTime > lTime) remoteItem else localItem
-            }
-        }
-        val merged = byId.values
-            .filter { it.deletedAt == null || it.deletedAt >= cutoff }
-            .sortedWith(
-                compareByDescending<Thought> { it.pinned }
-                    .thenByDescending { it.updatedAt }
-                    .thenByDescending { it.createdAt }
-                    .thenBy { it.id },
-            )
-        return ThoughtData(
-            version = THOUGHT_DATA_VERSION,
-            thoughts = merged,
+        val merged = mergeSyncRecords(
+            local.thoughts, remote.thoughts, Thought::id, Thought::deletedAt, nowMs - TOMBSTONE_TTL_MS, recordOrder,
         )
+        return ThoughtData(version = THOUGHT_DATA_VERSION, thoughts = sortThoughts(merged))
     }
 }

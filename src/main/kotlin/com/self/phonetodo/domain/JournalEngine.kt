@@ -32,7 +32,10 @@ data class JournalMonthGroup(
  */
 object JournalEngine {
 
-    const val TOMBSTONE_TTL_MS = 30L * 86_400_000L
+    const val TOMBSTONE_TTL_MS = SyncMerger.TOMBSTONE_TTL_MS
+    private val recordOrder = syncRecordOrder(JournalEntry.serializer(), JournalEntry::deletedAt) {
+        maxOf(it.createdAt, it.updatedAt, it.deletedAt ?: 0L)
+    }
 
     private val DAY_KEY_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
     private val DAY_FMT = DateTimeFormatter.ISO_LOCAL_DATE
@@ -161,10 +164,7 @@ object JournalEngine {
         }
     }
 
-    fun isSemanticallyEqual(a: JournalData, b: JournalData): Boolean {
-        if (a.entries.size != b.entries.size) return false
-        return a.entries.associateBy { it.id } == b.entries.associateBy { it.id }
-    }
+    fun isSemanticallyEqual(a: JournalData, b: JournalData): Boolean = a == b
 
     /** Deterministic per-entry LWW + deletedAt tombstone merge with 30-day pruning. */
     fun merge(
@@ -172,27 +172,10 @@ object JournalEngine {
         remote: JournalData,
         nowMs: Long = System.currentTimeMillis(),
     ): JournalData {
-        val cutoff = nowMs - TOMBSTONE_TTL_MS
-        val byId = LinkedHashMap<String, JournalEntry>()
-        for (entry in local.entries) {
-            byId[entry.id] = entry
-        }
-        for (remoteEntry in remote.entries) {
-            val localEntry = byId[remoteEntry.id]
-            if (localEntry == null) {
-                byId[remoteEntry.id] = remoteEntry
-            } else {
-                val lTime = maxOf(localEntry.updatedAt, localEntry.deletedAt ?: 0L, localEntry.createdAt)
-                val rTime = maxOf(remoteEntry.updatedAt, remoteEntry.deletedAt ?: 0L, remoteEntry.createdAt)
-                byId[remoteEntry.id] = if (rTime > lTime) remoteEntry else localEntry
-            }
-        }
-        val merged = sortEntries(
-            byId.values.filter { it.deletedAt == null || it.deletedAt >= cutoff },
+        val merged = mergeSyncRecords(
+            local.entries, remote.entries, JournalEntry::id, JournalEntry::deletedAt,
+            nowMs - TOMBSTONE_TTL_MS, recordOrder,
         )
-        return JournalData(
-            version = JOURNAL_DATA_VERSION,
-            entries = merged,
-        )
+        return JournalData(version = JOURNAL_DATA_VERSION, entries = sortEntries(merged))
     }
 }

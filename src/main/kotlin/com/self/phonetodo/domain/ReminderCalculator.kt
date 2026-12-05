@@ -95,6 +95,26 @@ object ReminderCalculator {
         return next <= now
     }
 
+    /** Moves a reminder to the requested device-local day without changing a repeating anchor. */
+    fun reminderOnLocalDay(reminder: Reminder, day: LocalDate, now: Long): Reminder {
+        val deviceZone = ZoneId.systemDefault()
+        val reminderZone = safeZone(reminder.timeZone)
+        val time = parseTime(reminder.time)
+        val candidate = ZonedDateTime.of(day, time, reminderZone).withZoneSameInstant(deviceZone)
+        val dateInReminderZone = day.plusDays(ChronoUnit.DAYS.between(candidate.toLocalDate(), day))
+        val start = day.atStartOfDay(deviceZone).toInstant().toEpochMilli()
+        val end = day.plusDays(1).atStartOfDay(deviceZone).toInstant().toEpochMilli() - 60_000L
+        val scheduled = wallToEpochMs(dateInReminderZone, time, reminderZone).coerceIn(start, end)
+        if (reminder.repeat.kind != RepeatKind.NONE) return reminder.copy(nextAt = scheduled, lastFiredAt = null)
+        val local = Instant.ofEpochMilli(scheduled).atZone(reminderZone)
+        return reminder.copy(
+            date = local.toLocalDate().toString(),
+            time = local.toLocalTime().truncatedTo(ChronoUnit.MINUTES).toString(),
+            nextAt = scheduled.takeIf { it > now },
+            lastFiredAt = null,
+        )
+    }
+
     /** Single source of truth for ordering pending todos. */
     fun sortPendingTodos(todos: List<Todo>): List<Todo> =
         todos.sortedWith(
@@ -351,7 +371,9 @@ object ReminderCalculator {
         val zone = safeZone(tz)
         val now = Instant.ofEpochMilli(nowMs).atZone(zone)
         val today19 = now.toLocalDate().atTime(19, 0).atZone(zone)
-        val minTarget = now.plusMinutes(30).truncatedTo(ChronoUnit.MINUTES)
+        val earliest = now.plusMinutes(30)
+        val minute = earliest.truncatedTo(ChronoUnit.MINUTES)
+        val minTarget = if (minute.isBefore(earliest)) minute.plusMinutes(1) else minute
         val chosen = if (!today19.isBefore(minTarget)) today19 else minTarget
         return buildReminder(chosen.toLocalDate(), chosen.hour, chosen.minute, tz, nowMs = nowMs)
     }

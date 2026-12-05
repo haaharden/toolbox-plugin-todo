@@ -18,6 +18,7 @@ import com.self.phonetodo.model.Repeat
 import com.self.phonetodo.model.RepeatKind
 import com.self.phonetodo.model.RewardData
 import com.self.phonetodo.model.RewardLedgerEntry
+import com.self.phonetodo.model.RewardLedgerKind
 import com.self.phonetodo.model.ThoughtData
 import com.self.phonetodo.model.Todo
 import com.self.phonetodo.model.TodoData
@@ -120,6 +121,40 @@ class SyncContractGoldenTests {
         assertEquals(600, capped.ledger.size)
         assertEquals(later.ledger.single(), capped.ledger.last())
         assertEquals(capped, RewardEngine.merge(capped, capped, now))
+    }
+
+    @Test fun legacyRevocationBeforeCreationStaysRevokedWithoutPropagating() {
+        val legacy = RewardLedgerEntry(
+            id = "legacy", kind = RewardLedgerKind.EARN, pointsDelta = 5, title = "Check",
+            dayKey = "2026-12-05", sourceKey = "source", createdAt = 1000, revokedAt = 900,
+        )
+        val earlier = legacy.copy(id = "earlier", createdAt = 800, revokedAt = null)
+        val merged = RewardEngine.normalizeLedger(listOf(legacy.copy(revokedAt = null), legacy, earlier))
+
+        assertEquals(listOf(legacy, earlier), merged)
+        assertEquals(listOf(earlier), RewardData(ledger = merged).activeLedger())
+    }
+
+    @Test fun undoingDeduplicatedLocalAwardRevokesTheActiveRemoteAward() {
+        for (batch in listOf(false, true)) {
+            val rewards = RewardRepository(directory.newFolder())
+            val todo = Todo("todo", "Task")
+            val at = 1000L
+            val local = rewards.awardForTodoCompleted(todo, "2026-12-05", at).entries.single()
+            val earlier = local.copy(id = "remote-award", createdAt = at - 100)
+            val merged = rewards.mergeFromSync(RewardData(ledger = listOf(earlier)), at)
+            assertEquals(at, merged.ledger.single { it.id == local.id }.revokedAt)
+            assertEquals(listOf(earlier), merged.activeLedger())
+            assertEquals(5, merged.availableBalance())
+
+            if (batch) assertEquals(1, rewards.revokeEntries(listOf(local.id), at + 1))
+            else assertTrue(rewards.revokeEntry(local.id, at + 1))
+
+            val undone = rewards.data.value
+            assertEquals(listOf(at + 1, at + 1), undone.ledger.map { it.revokedAt })
+            assertEquals(0, undone.availableBalance())
+            assertEquals(undone, RewardEngine.merge(RewardData(ledger = listOf(earlier)), undone, at + 2))
+        }
     }
 
     @Test fun sameMillisecondRewardUndoPropagatesAndAllowsReaward() {

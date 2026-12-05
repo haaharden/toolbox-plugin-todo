@@ -449,7 +449,7 @@ object RewardEngine {
         val byId = entries.groupBy { it.id }.values.map { versions ->
             val winner = versions.maxWith(ledgerPayloadOrder)
             val revokedAt = versions.mapNotNull { entry ->
-                entry.revokedAt?.takeIf { entry.sourceKey == null || it > entry.createdAt }
+                entry.revokedAt?.takeIf { entry.sourceKey == null || it != entry.createdAt }
             }.maxOrNull()
             winner.copy(revokedAt = revokedAt)
         }
@@ -457,7 +457,7 @@ object RewardEngine {
         for (entry in byId) {
             val source = entry.sourceKey ?: continue
             val revokedAt = entry.revokedAt ?: continue
-            // A duplicate marker equals createdAt. Only an actual undo propagates to other IDs.
+            // Only a revocation later than creation can propagate to other IDs.
             if (revokedAt > entry.createdAt) undoBySource.merge(source, revokedAt, ::maxOf)
         }
         val retained = byId.sortedWith(ledgerOutputOrder).take(LEDGER_MAX_ENTRIES)
@@ -469,7 +469,7 @@ object RewardEngine {
             val revokedAt = entry.revokedAt
             when {
                 undo != null && entry.createdAt < undo -> entry.copy(revokedAt = undo)
-                revokedAt != null && revokedAt > entry.createdAt -> entry
+                revokedAt != null && revokedAt != entry.createdAt -> entry
                 activeSources.add(source) -> entry.copy(revokedAt = null)
                 else -> entry.copy(revokedAt = entry.createdAt)
             }

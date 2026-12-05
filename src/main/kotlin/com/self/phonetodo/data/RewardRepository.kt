@@ -444,14 +444,14 @@ class RewardRepository internal constructor(private val dataDir: File) {
         var found = false
         mutate { cur ->
             val next = cur.ledger.map { e ->
-                if (e.id == entryId && e.revokedAt == null) {
+                if (e.id == entryId && (e.revokedAt == null || (e.sourceKey != null && e.revokedAt == e.createdAt))) {
                     found = true
                     e.revoke(nowMs)
                 } else {
                     e
                 }
             }
-            if (!found) cur else cur.copy(ledger = next)
+            if (!found) cur else cur.copy(ledger = RewardEngine.normalizeLedger(next))
         }
         return found
     }
@@ -462,14 +462,14 @@ class RewardRepository internal constructor(private val dataDir: File) {
         var count = 0
         mutate { cur ->
             val next = cur.ledger.map { e ->
-                if (e.id in idSet && e.revokedAt == null) {
+                if (e.id in idSet && (e.revokedAt == null || (e.sourceKey != null && e.revokedAt == e.createdAt))) {
                     count++
                     e.revoke(nowMs)
                 } else {
                     e
                 }
             }
-            if (count == 0) cur else cur.copy(ledger = next)
+            if (count == 0) cur else cur.copy(ledger = RewardEngine.normalizeLedger(next))
         }
         return count
     }

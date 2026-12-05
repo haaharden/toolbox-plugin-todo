@@ -101,33 +101,48 @@ class RewardRepository internal constructor(private val dataDir: File) {
 
     // ─── Linked Auto-Awards (Todo / Habit / Plan) ────────────────────────────
 
+    fun applyTodoToggle(result: TodoToggleResult, dayKey: String, nowMs: Long = System.currentTimeMillis()): RewardGrantResult {
+        if (result.previous.done) {
+            for ((before, after) in result.changes) {
+                if (before.done && !after.done) revokeForTodoUncompleted(before.id, nowMs = nowMs)
+            }
+            return RewardGrantResult(0, emptyList())
+        }
+        return awardForTodosCompleted(listOfNotNull(result.previous, result.completedParent), dayKey, nowMs)
+    }
+
     fun awardForTodoCompleted(
         todo: Todo,
         dayKey: String,
         nowMs: Long = System.currentTimeMillis(),
-    ): RewardGrantResult {
-        var granted = emptyList<RewardLedgerEntry>()
+    ): RewardGrantResult = awardForTodosCompleted(listOf(todo), dayKey, nowMs)
+
+    private fun awardForTodosCompleted(todos: List<Todo>, dayKey: String, nowMs: Long): RewardGrantResult {
+        val granted = mutableListOf<RewardLedgerEntry>()
         mutate { cur ->
-            val activeKeys = cur.activeLedger().mapNotNull { it.sourceKey }.toSet()
-            val matched = RewardEngine.matchTodoRules(todo, cur, dayKey)
-            val newEntries = matched.mapNotNull { rule ->
-                val sk = RewardEngine.todoSourceKey(todo.id, dayKey, rule.id)
-                if (sk in activeKeys) return@mapNotNull null
-                RewardLedgerEntry(
-                    id = newId("led"),
-                    kind = RewardLedgerKind.EARN,
-                    pointsDelta = rule.points,
-                    title = rule.name,
-                    detail = todo.text.take(40),
-                    ruleId = rule.id,
-                    dayKey = dayKey,
-                    sourceKey = sk,
-                    createdAt = cur.ledger.nextAwardTimestamp(sk, nowMs),
-                )
+            var updated = cur
+            for (todo in todos) {
+                val activeKeys = updated.activeLedger().mapNotNull { it.sourceKey }.toSet()
+                val newEntries = RewardEngine.matchTodoRules(todo, updated, dayKey).mapNotNull { rule ->
+                    val source = RewardEngine.todoSourceKey(todo.id, dayKey, rule.id)
+                    if (source in activeKeys) return@mapNotNull null
+                    RewardLedgerEntry(
+                        id = newId("led"),
+                        kind = RewardLedgerKind.EARN,
+                        pointsDelta = rule.points,
+                        title = rule.name,
+                        detail = todo.text.take(40),
+                        ruleId = rule.id,
+                        dayKey = dayKey,
+                        sourceKey = source,
+                        createdAt = updated.ledger.nextAwardTimestamp(source, nowMs),
+                    )
+                }
+                if (newEntries.isEmpty()) continue
+                granted.addAll(newEntries)
+                updated = updated.copy(ledger = RewardEngine.normalizeLedger(newEntries + updated.ledger))
             }
-            if (newEntries.isEmpty()) return@mutate cur
-            granted = newEntries
-            cur.copy(ledger = RewardEngine.normalizeLedger(newEntries + cur.ledger))
+            updated
         }
         return RewardGrantResult(granted.sumOf { it.pointsDelta }, granted)
     }

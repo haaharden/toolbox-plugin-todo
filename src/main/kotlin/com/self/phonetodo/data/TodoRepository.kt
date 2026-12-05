@@ -33,13 +33,17 @@ data class TodoToggleResult(
     val previous: Todo,
     /** Non-null when checking a recurring todo advanced it to the next cycle instead of permanently finishing it. */
     val advancedNextAt: Long? = null,
-    /** Non-null when completing the last subtask auto-completed its parent task. */
-    val autoCompletedParentTitle: String? = null,
+    /** Snapshot of a parent completed or advanced by checking the last subtask. */
+    val completedParent: Todo? = null,
     /** Non-null when completing this todo finished all pending linked todos of an ACTIVE personal Plan. */
     val allLinkedTodosDonePlan: Plan? = null,
     val advancedTodo: Todo? = null,
     internal val changes: List<Pair<Todo, Todo>> = emptyList(),
-)
+) {
+    val autoCompletedParentTitle: String? = completedParent?.text
+}
+
+internal data class TodoChangeResult(val previous: Todo, val changes: List<Pair<Todo, Todo>>)
 
 data class PlanToggleResult(
     val previous: Plan,
@@ -294,9 +298,11 @@ class TodoRepository internal constructor(private val dataDir: File) {
         val reminder = todo.reminder ?: return null
         if (todo.done) return reminder
         if (reminder.repeat.kind == RepeatKind.NONE && ReminderCalculator.isFiredOrOverdue(reminder, now)) return null
-        if (scope == PlanScope.DAY && !target.isNullOrBlank() &&
-            PlannerEngine.localDayKeyOfMs(ReminderCalculator.displayEpochMs(reminder)) != target
-        ) {
+        if (scope == PlanScope.DAY && !target.isNullOrBlank()) {
+            val nextAt = reminder.nextAt
+            if (reminder.lastFiredAt == null && nextAt != null && nextAt > now &&
+                PlannerEngine.localDayKeyOfMs(nextAt) == target
+            ) return reminder
             return ReminderCalculator.reminderOnLocalDay(reminder, PlannerEngine.parseDayKey(target), now)
         }
         if (scope != PlanScope.DAY && ReminderCalculator.isPastCarryover(todo, now)) {
@@ -371,7 +377,7 @@ class TodoRepository internal constructor(private val dataDir: File) {
                 ReminderCalculator.nextOccurrenceAfterComplete(it, now)
             }
             var advancedTodo: Todo? = null
-            var autoCompletedParentTitle: String? = null
+            var completedParent: Todo? = null
             var updatedTodos = current.todos
             if (advancedNext != null) {
                 advancedTodo = target
@@ -393,7 +399,7 @@ class TodoRepository internal constructor(private val dataDir: File) {
                         if (toggled.done && !parent.done && updatedTodos.none {
                                 it.deletedAt == null && it.parentId == parent.id && !it.done
                             }) {
-                            autoCompletedParentTitle = parent.text
+                            completedParent = parent
                             advancedNext = parent.reminder?.let { ReminderCalculator.nextOccurrenceAfterComplete(it, now) }
                             if (advancedNext != null) {
                                 advancedTodo = parent
@@ -424,7 +430,7 @@ class TodoRepository internal constructor(private val dataDir: File) {
             nextData to TodoToggleResult(
                 previous = target,
                 advancedNextAt = advancedNext,
-                autoCompletedParentTitle = autoCompletedParentTitle,
+                completedParent = completedParent,
                 allLinkedTodosDonePlan = completedPlan,
                 advancedTodo = advancedTodo,
                 changes = current.todos.zip(updatedTodos).filter { (before, after) -> before != after },
@@ -469,8 +475,14 @@ class TodoRepository internal constructor(private val dataDir: File) {
         }
     }
 
-    fun undoTodoToggle(result: TodoToggleResult, now: Long = System.currentTimeMillis()): Boolean {
-        val changes = result.changes.associateBy { (before, _) -> before.id }
+    fun undoTodoToggle(result: TodoToggleResult, now: Long = System.currentTimeMillis()): Boolean =
+        undoTodoChanges(result.changes, now)
+
+    internal fun undoTodoChange(result: TodoChangeResult, now: Long = System.currentTimeMillis()): Boolean =
+        undoTodoChanges(result.changes, now)
+
+    private fun undoTodoChanges(changed: List<Pair<Todo, Todo>>, now: Long): Boolean {
+        val changes = changed.associateBy { (before, _) -> before.id }
         val mutated = synchronized(lock) {
             val current = _data.value
             val byId = current.todos.associateBy { it.id }
@@ -487,77 +499,30 @@ class TodoRepository internal constructor(private val dataDir: File) {
     }
 
     /** Permanently marks a todo (including recurring todos) as done, ending future repeats. */
-    fun finishTodoPermanently(todoId: String, now: Long = System.currentTimeMillis()): Todo? {
-        var previous: Todo? = null
-        val mutated = synchronized(lock) {
+    internal fun finishTodoPermanently(todoId: String, now: Long = System.currentTimeMillis()): TodoChangeResult? =
+        changeTodoWithUndo(todoId) { todo -> if (todo.id == todoId) withDone(todo, true, now) else todo }
+
+    internal fun deleteTodo(todoId: String, now: Long = System.currentTimeMillis()): TodoChangeResult? =
+        changeTodoWithUndo(todoId) { todo ->
+            if (todo.deletedAt == null && (todo.id == todoId || todo.parentId == todoId)) {
+                todo.copy(deletedAt = now, updatedAt = now)
+            } else {
+                todo
+            }
+        }
+
+    private fun changeTodoWithUndo(todoId: String, transform: (Todo) -> Todo): TodoChangeResult? {
+        val (mutated, result) = synchronized(lock) {
             val current = _data.value
-            val target = current.activeTodos().firstOrNull { it.id == todoId } ?: return null
-            previous = target
-            val nextData = current.copy(
-                version = DATA_VERSION,
-                todos = current.todos.map { todo ->
-                    if (todo.id != todoId) return@map todo
-                    todo.copy(
-                        done = true,
-                        doneAt = now,
-                        reminder = todo.reminder?.copy(lastFiredAt = null),
-                        updatedAt = now,
-                    )
-                },
-            )
+            val target = current.todos.firstOrNull { it.id == todoId && it.deletedAt == null } ?: return null
+            val todos = current.todos.map(transform)
+            val nextData = current.copy(todos = todos)
             writeAtomic(nextData)
             _data.value = nextData
-            nextData
+            nextData to TodoChangeResult(target, current.todos.zip(todos).filter { (before, after) -> before != after })
         }
         onDataMutated?.invoke(mutated, true)
-        return previous
-    }
-
-    fun deleteTodo(todoId: String): Todo? {
-        var previous: Todo? = null
-        val now = System.currentTimeMillis()
-        val mutated = synchronized(lock) {
-            val current = _data.value
-            val target = current.activeTodos().firstOrNull { it.id == todoId } ?: return null
-            previous = target
-            val nextData = current.copy(
-                version = DATA_VERSION,
-                todos = current.todos.map { todo ->
-                    if (todo.id == todoId || (todo.deletedAt == null && todo.parentId == todoId)) {
-                        todo.copy(deletedAt = now, updatedAt = now)
-                    } else {
-                        todo
-                    }
-                },
-            )
-            writeAtomic(nextData)
-            _data.value = nextData
-            nextData
-        }
-        onDataMutated?.invoke(mutated, true)
-        return previous
-    }
-
-    /** Lossless restore for 3.5-second Undo (completion, recurring advance, or deletion). */
-    fun restoreTodo(snapshot: Todo) {
-        val now = System.currentTimeMillis()
-        updateData { current ->
-            val exists = current.todos.any { it.id == snapshot.id }
-            val restored = snapshot.copy(deletedAt = null, updatedAt = now)
-            current.copy(
-                todos = if (exists) {
-                    current.todos.map {
-                        when {
-                            it.id == snapshot.id -> restored
-                            it.parentId == snapshot.id && it.deletedAt != null -> it.copy(deletedAt = null, updatedAt = now)
-                            else -> it
-                        }
-                    }
-                } else {
-                    listOf(restored) + current.todos
-                },
-            )
-        }
+        return result
     }
 
     // -------------------------------------------------------------------------

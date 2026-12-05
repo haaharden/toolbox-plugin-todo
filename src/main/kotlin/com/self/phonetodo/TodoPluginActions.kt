@@ -191,9 +191,9 @@ internal fun createTodoPluginActions(plugin: TodoPlugin): List<PluginAction> = l
                 else -> null
             } ?: return PluginActionResult(ok = false, summary = "未找到匹配的未完成待办")
 
-            repo.toggleTodoDone(target.id)
-            val todayKey = PlannerEngine.todayDayKey()
-            val award = rewardRepo.awardForTodoCompleted(target, todayKey)
+            val result = repo.toggleTodoDone(target.id)
+                ?: return PluginActionResult(ok = false, summary = "未找到匹配的未完成待办")
+            val award = rewardRepo.applyTodoToggle(result, PlannerEngine.todayDayKey())
             val ptsSuffix = if (award.awarded) "，获得 +${award.totalPoints} 积分" else ""
             return PluginActionResult(
                 ok = true,

@@ -29,6 +29,7 @@ object RewardEngine {
         maxOf(it.createdAt, it.updatedAt, it.deletedAt ?: 0L)
     }
     private val ledgerOrder = compareBy(RewardLedgerEntry::createdAt).thenBy(RewardLedgerEntry::id)
+    private val ledgerOutputOrder = compareByDescending(RewardLedgerEntry::createdAt).thenBy(RewardLedgerEntry::id)
     private val ledgerPayloadOrder = compareBy(RewardLedgerEntry::createdAt).thenComparator { a, b ->
         compareSyncPayload(a.copy(revokedAt = null), b.copy(revokedAt = null), RewardLedgerEntry.serializer())
     }
@@ -447,7 +448,10 @@ object RewardEngine {
     fun normalizeLedger(entries: List<RewardLedgerEntry>): List<RewardLedgerEntry> {
         val byId = entries.groupBy { it.id }.values.map { versions ->
             val winner = versions.maxWith(ledgerPayloadOrder)
-            winner.copy(revokedAt = versions.mapNotNull { it.revokedAt }.maxOrNull())
+            val revokedAt = versions.mapNotNull { entry ->
+                entry.revokedAt?.takeIf { entry.sourceKey == null || it > entry.createdAt }
+            }.maxOrNull()
+            winner.copy(revokedAt = revokedAt)
         }
         val undoBySource = mutableMapOf<String, Long>()
         for (entry in byId) {
@@ -456,19 +460,20 @@ object RewardEngine {
             // A duplicate marker equals createdAt. Only an actual undo propagates to other IDs.
             if (revokedAt > entry.createdAt) undoBySource.merge(source, revokedAt, ::maxOf)
         }
+        val retained = byId.sortedWith(ledgerOutputOrder).take(LEDGER_MAX_ENTRIES)
         val activeSources = mutableSetOf<String>()
-        return byId.sortedWith(ledgerOrder).map { entry ->
+        return retained.sortedWith(ledgerOrder).map { entry ->
             val source = entry.sourceKey
             if (source == null) return@map entry
             val undo = undoBySource[source]
+            val revokedAt = entry.revokedAt
             when {
                 undo != null && entry.createdAt < undo -> entry.copy(revokedAt = undo)
-                entry.revokedAt != null -> entry
-                !activeSources.add(source) -> entry.copy(revokedAt = entry.createdAt)
-                else -> entry
+                revokedAt != null && revokedAt > entry.createdAt -> entry
+                activeSources.add(source) -> entry.copy(revokedAt = null)
+                else -> entry.copy(revokedAt = entry.createdAt)
             }
-        }.sortedWith(compareByDescending(RewardLedgerEntry::createdAt).thenBy(RewardLedgerEntry::id))
-            .take(LEDGER_MAX_ENTRIES)
+        }.sortedWith(ledgerOutputOrder)
     }
 
     fun todoSourceKey(todoId: String, dayKey: String, ruleId: String): String =

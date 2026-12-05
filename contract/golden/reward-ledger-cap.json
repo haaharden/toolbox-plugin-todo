@@ -42,5 +42,15 @@
     ],
     "settledUsageDays":["2026-12-01","2026-12-02","2026-12-03"]
   },
-  "expectedBalance": 612
+  "expectedBalance": 612,
+  "deliveryOrder": {
+    "earlier": {"ledger":[{"id":"a","kind":"earn","pointsDelta":5,"title":"Check","dayKey":"2026-12-01","sourceKey":"habit:h:2026-12-01:r","createdAt":100}]},
+    "later": {"ledger":[{"id":"b","kind":"earn","pointsDelta":5,"title":"Check","dayKey":"2026-12-01","sourceKey":"habit:h:2026-12-01:r","createdAt":200}]},
+    "undo": {"ledger":[{"id":"a","kind":"earn","pointsDelta":5,"title":"Check","dayKey":"2026-12-01","sourceKey":"habit:h:2026-12-01:r","createdAt":100,"revokedAt":150}]},
+    "expected": {"ledger":[
+      {"id":"b","kind":"earn","pointsDelta":5,"title":"Check","dayKey":"2026-12-01","sourceKey":"habit:h:2026-12-01:r","createdAt":200},
+      {"id":"a","kind":"earn","pointsDelta":5,"title":"Check","dayKey":"2026-12-01","sourceKey":"habit:h:2026-12-01:r","createdAt":100,"revokedAt":150}
+    ]},
+    "expectedBalance": 5
+  }
 }

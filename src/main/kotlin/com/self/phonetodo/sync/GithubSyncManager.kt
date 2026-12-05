@@ -1,5 +1,10 @@
 package com.self.phonetodo.sync
 
+import com.google.gson.JsonParseException
+import com.google.gson.JsonParser
+import com.google.gson.Strictness
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
 import com.self.phonetodo.data.JournalRepository
 import com.self.phonetodo.data.RewardRepository
 import com.self.phonetodo.data.SettingsRepository
@@ -17,15 +22,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.SerialKind
+import kotlinx.serialization.descriptors.StructureKind
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -33,6 +45,10 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.io.StringReader
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
 import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
@@ -71,7 +87,11 @@ class GithubSyncManager(
         const val THOUGHTS_SYNC_FILE_PATH = "thoughts.json"
         const val JOURNALS_SYNC_FILE_PATH = "journals.json"
         private val REPO_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
-        private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        private val json = Json {
+            isLenient = false
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
         private val timestampedCollections = setOf("todos", "habits", "memos", "plans", "thoughts", "entries", "rules", "rewards", "ledger")
 
         fun normalizeRepo(raw: String): String? {
@@ -127,7 +147,42 @@ class GithubSyncManager(
             return run.report()
         }
 
+        private fun parseCloudJson(text: String): JsonObject {
+            // kotlinx's tree parser accepts unquoted literal values, even with isLenient disabled.
+            try {
+                JsonReader(StringReader(text)).use { reader ->
+                    reader.strictness = Strictness.STRICT
+                    require(JsonParser.parseReader(reader).isJsonObject && reader.peek() == JsonToken.END_DOCUMENT)
+                }
+            } catch (e: JsonParseException) {
+                throw IllegalArgumentException("Invalid cloud JSON", e)
+            } catch (e: IOException) {
+                throw IllegalArgumentException("Invalid cloud JSON", e)
+            }
+            return json.parseToJsonElement(text).jsonObject
+        }
+
+        @OptIn(ExperimentalSerializationApi::class)
+        private fun checkKnownTypes(value: JsonElement, schema: SerialDescriptor) {
+            if (value == JsonNull) {
+                require(schema.isNullable)
+                return
+            }
+            when (schema.kind) {
+                PrimitiveKind.STRING, PrimitiveKind.CHAR, SerialKind.ENUM -> require(value.jsonPrimitive.isString)
+                is PrimitiveKind -> require(!value.jsonPrimitive.isString)
+                StructureKind.CLASS, StructureKind.OBJECT -> value.jsonObject.forEach { (name, child) ->
+                    val index = schema.getElementIndex(name)
+                    if (index >= 0) checkKnownTypes(child, schema.getElementDescriptor(index))
+                }
+                StructureKind.LIST -> value.jsonArray.forEach { checkKnownTypes(it, schema.getElementDescriptor(0)) }
+                StructureKind.MAP -> value.jsonObject.values.forEach { checkKnownTypes(it, schema.getElementDescriptor(1)) }
+                else -> error("Unsupported cloud schema ${schema.kind}")
+            }
+        }
+
         private fun <T> decodeRemote(raw: JsonObject, serializer: KSerializer<T>, empty: T): T {
+            checkKnownTypes(raw, serializer.descriptor)
             val maxVersion = json.encodeToJsonElement(serializer, empty).jsonObject.getValue("version").jsonPrimitive.intOrNull!!
             raw["version"]?.let {
                 val version = it.jsonPrimitive
@@ -189,7 +244,7 @@ class GithubSyncManager(
                     file = transport.fetchRemoteFile(repo, token, path)
                     raw = file?.let {
                         require(it.sha.isNotBlank()) { "Missing cloud document SHA" }
-                        json.parseToJsonElement(it.rawText).jsonObject
+                        parseCloudJson(it.rawText)
                     }
                     remote = if (raw == null) empty else decodeRemote(raw, serializer, empty)
                 } catch (_: IllegalArgumentException) {
@@ -352,7 +407,7 @@ class GithubSyncManager(
             val sha = obj["sha"]?.jsonPrimitive?.content.orEmpty()
             val rawBase64 = obj["content"]?.jsonPrimitive?.content.orEmpty()
             val rawJson = if (rawBase64.isNotBlank()) {
-                String(Base64.getMimeDecoder().decode(rawBase64), Charsets.UTF_8)
+                decodeCloudUtf8(Base64.getMimeDecoder().decode(rawBase64))
             } else {
                 val downloadUrl = obj["download_url"]?.jsonPrimitive?.content.orEmpty()
                 if (downloadUrl.isNotBlank()) downloadRawUrl(downloadUrl, token) else ""
@@ -365,8 +420,14 @@ class GithubSyncManager(
         val req = baseRequest(url, token).get().build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("下载云端大文件失败 (${resp.code})")
-            return resp.body?.string().orEmpty()
+            return decodeCloudUtf8(resp.body?.bytes() ?: byteArrayOf())
         }
+    }
+
+    private fun decodeCloudUtf8(bytes: ByteArray): String = try {
+        Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+    } catch (e: CharacterCodingException) {
+        throw IllegalArgumentException("Invalid cloud UTF-8", e)
     }
 
     private fun putRemoteFileAtPath(repo: String, token: String, path: String, content: String, sha: String?) {

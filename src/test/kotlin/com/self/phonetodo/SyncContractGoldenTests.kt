@@ -14,6 +14,8 @@ import com.self.phonetodo.model.JournalData
 import com.self.phonetodo.model.Plan
 import com.self.phonetodo.model.PlanScope
 import com.self.phonetodo.model.Reminder
+import com.self.phonetodo.model.Repeat
+import com.self.phonetodo.model.RepeatKind
 import com.self.phonetodo.model.RewardData
 import com.self.phonetodo.model.RewardLedgerEntry
 import com.self.phonetodo.model.ThoughtData
@@ -81,6 +83,45 @@ class SyncContractGoldenTests {
         assertEquals(fixture.getValue("expectedBalance").jsonPrimitive.int, expected.availableBalance())
     }
 
+    @Test fun laterRewardSurvivesWhetherItArrivesBeforeOrAfterUndo() {
+        val fixture = fixture("reward-ledger-cap")
+        val now = fixture.timestamp("nowMs")
+        val delivery = fixture.document<JsonObject>("deliveryOrder")
+        val earlier = delivery.document<RewardData>("earlier")
+        val later = delivery.document<RewardData>("later")
+        val undo = delivery.document<RewardData>("undo")
+        val expected = delivery.document<RewardData>("expected")
+        val beforeUndo = RewardEngine.merge(earlier, later, now)
+        assertEquals(200L, beforeUndo.ledger.single { it.id == "b" }.revokedAt)
+        val outcomes = listOf(
+            RewardEngine.merge(beforeUndo, undo, now),
+            RewardEngine.merge(undo, beforeUndo, now),
+            RewardEngine.merge(RewardEngine.merge(earlier, undo, now), later, now),
+            RewardEngine.merge(earlier, RewardEngine.merge(later, undo, now), now),
+        )
+        for (outcome in outcomes) {
+            assertEquals(expected, outcome)
+            assertEquals(delivery.getValue("expectedBalance").jsonPrimitive.int, outcome.availableBalance())
+            assertEquals(outcome, RewardEngine.merge(outcome, outcome, now))
+        }
+    }
+
+    @Test fun ledgerCapRecomputesDeduplicationWhenItDropsTheEarliestAward() {
+        val fixture = fixture("reward-ledger-cap")
+        val now = fixture.timestamp("nowMs")
+        val delivery = fixture.document<JsonObject>("deliveryOrder")
+        val earlier = delivery.document<RewardData>("earlier")
+        val later = delivery.document<RewardData>("later")
+        val entry = earlier.ledger.single()
+        val filler = (1..599).map { entry.copy(id = "filler-$it", pointsDelta = 1, sourceKey = null, createdAt = 300) }
+        val marked = RewardEngine.merge(earlier, later, now)
+        val capped = RewardEngine.merge(marked, RewardData(ledger = filler), now)
+
+        assertEquals(600, capped.ledger.size)
+        assertEquals(later.ledger.single(), capped.ledger.last())
+        assertEquals(capped, RewardEngine.merge(capped, capped, now))
+    }
+
     @Test fun sameMillisecondRewardUndoPropagatesAndAllowsReaward() {
         val rewards = RewardRepository(directory.newFolder())
         val todo = Todo("todo", "Task")
@@ -116,6 +157,52 @@ class SyncContractGoldenTests {
                 assertEquals(initial.todos, restored)
             }
         }
+    }
+
+    @Test fun completingLastChildCreditsBothTasksAndUndoRevokesBothAwards() = withTimeZone("UTC") {
+        val day = "2026-12-05"
+        val now = Instant.parse("2026-12-05T09:00:00Z").toEpochMilli()
+        val daily = Reminder(day, "10:00", "UTC", Repeat(RepeatKind.DAILY), nextAt = now + 3_600_000L)
+        for (reminder in listOf(null, daily)) {
+            val local = directory.newFolder()
+            val todoRepo = TodoRepository(local)
+            val rewards = RewardRepository(local)
+            val parent = Todo("parent", "Routine", createdAt = 10, reminder = reminder)
+            val child = Todo("child", "Step", createdAt = 20, parentId = parent.id)
+            todoRepo.updateData { it.copy(todos = listOf(parent, child)) }
+
+            val result = todoRepo.toggleTodoDone(child.id, now)!!
+            val award = rewards.applyTodoToggle(result, day, now)
+            assertEquals(parent, result.completedParent)
+            assertEquals(reminder == null, result.advancedNextAt == null)
+            assertEquals(7, award.totalPoints)
+            assertEquals(mapOf("todo:parent:$day:rule_todo_basic" to 5, "todo:child:$day:rule_todo_subtask" to 2),
+                award.entries.associate { it.sourceKey to it.pointsDelta })
+            assertEquals(7, rewards.data.value.availableBalance())
+
+            assertTrue(todoRepo.undoTodoToggle(result, now + 1))
+            assertEquals(2, rewards.revokeEntries(award.entries.map { it.id }, now + 1))
+            assertEquals(0, rewards.data.value.availableBalance())
+            assertEquals(listOf(parent.id, child.id), todoRepo.data.value.activeTodos().filter { !it.done }.map { it.id })
+        }
+    }
+
+    @Test fun undoFinishAndParentDeletePreserveIndependentlyDeletedChild() {
+        val todoRepo = TodoRepository(directory.newFolder())
+        val parent = Todo("parent", "Routine", createdAt = 10,
+            reminder = Reminder("2026-12-05", "09:00", "UTC", Repeat(RepeatKind.DAILY)))
+        val live = Todo("live", "Live child", createdAt = 12, parentId = parent.id)
+        val deleted = Todo("deleted", "Deleted child", createdAt = 13, parentId = parent.id, updatedAt = 20, deletedAt = 20)
+        todoRepo.updateData { it.copy(todos = listOf(parent, live, deleted)) }
+
+        val finish = todoRepo.finishTodoPermanently(parent.id, now = 30)!!
+        assertTrue(todoRepo.undoTodoChange(finish, now = 31))
+        assertEquals(listOf(parent.copy(updatedAt = 31), live, deleted), todoRepo.data.value.todos)
+
+        val deletion = todoRepo.deleteTodo(parent.id, now = 40)!!
+        assertTrue(todoRepo.data.value.activeTodos().isEmpty())
+        assertTrue(todoRepo.undoTodoChange(deletion, now = 41))
+        assertEquals(listOf(parent.copy(updatedAt = 41), live.copy(updatedAt = 41), deleted), todoRepo.data.value.todos)
     }
 
     @Test fun staleEditorCannotRestoreRemoteTombstone() {
@@ -177,6 +264,30 @@ class SyncContractGoldenTests {
         }
     }
 
+    @Test fun malformedJournalContentPreservesRemoteBytesAndSha() {
+        val path = GithubSyncManager.JOURNALS_SYNC_FILE_PATH
+        val malformed = listOf(
+            """{"entries":[{"id":"j","dateKey":"2026-12-05","createdAt":"1000"}]}""",
+            """{"entries":[],"desktopExtension":{"items":[true,broken]}}""",
+            """{"entries":[{"id":"j","dateKey":"2026-12-05","createdAt":1000}],"notes":"one
+two"}""",
+        )
+        for (content in malformed) {
+            val local = directory.newFolder()
+            val todo = TodoRepository(local).also { it.addTodo("Local Todo") }
+            val journal = JournalRepository(local).also { it.addEntry("2026-12-05", "Local Journal", "Body") }
+            val prior = journal.data.value
+            val transport = TestSyncTransport(mapOf(path to content))
+
+            val report = GithubSyncManager.syncFiles("owner/repo", "token", todo, transport, journalRepository = journal)
+
+            assertEquals(listOf(path), report.skippedFiles)
+            assertEquals(listOf(GithubSyncManager.SYNC_FILE_PATH), transport.writes)
+            assertEquals(GithubSyncManager.RemoteFile("initial", content), transport.files[path])
+            assertEquals(prior, journal.data.value)
+        }
+    }
+
     @Test fun uploadedOrderConvergesWithoutDroppingUnknownFields() {
         val fixture = fixture("stable-ordering")
         val todoRepo = TodoRepository(directory.newFolder())
@@ -234,6 +345,23 @@ class SyncContractGoldenTests {
         todoRepo.setTodoPlan(future.id, PlanScope.DAY, today, now)
         assertNull(todoRepo.data.value.todos.first().reminder)
         assertEquals(Reminder(today, "12:00", "UTC", nextAt = now + 7_200_000L), todoRepo.data.value.todos.last().reminder)
+    }
+
+    @Test fun movingFiredRepeatingReminderToTodayClearsFiredState() = withTimeZone("UTC") {
+        val today = "2026-12-05"
+        val firedAt = Instant.parse("2026-12-05T09:00:00Z").toEpochMilli()
+        val now = firedAt + 3_600_000L
+        val reminder = Reminder(today, "09:00", "UTC", Repeat(RepeatKind.DAILY),
+            nextAt = firedAt + 86_400_000L, lastFiredAt = firedAt)
+        val todoRepo = TodoRepository(directory.newFolder())
+        val todo = Todo("recurring", "Recurring", reminder = reminder)
+        val upcoming = Todo("upcoming", "Upcoming", reminder = reminder.copy(nextAt = now + 3_600_000L, lastFiredAt = null))
+        todoRepo.updateData { it.copy(todos = listOf(todo, upcoming)) }
+
+        todoRepo.setTodoPlan(todo.id, PlanScope.DAY, today, now)
+        todoRepo.setTodoPlan(upcoming.id, PlanScope.DAY, today, now)
+        assertEquals(reminder.copy(nextAt = firedAt, lastFiredAt = null), todoRepo.data.value.todos.first().reminder)
+        assertEquals(upcoming.reminder, todoRepo.data.value.todos.last().reminder)
     }
 
     @Test fun sendingPlanDeduplicatesWhenDefaultReminderCrossesMidnight() = withTimeZone("UTC") {

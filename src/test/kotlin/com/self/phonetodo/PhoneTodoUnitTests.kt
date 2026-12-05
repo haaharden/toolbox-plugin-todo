@@ -435,7 +435,7 @@ class PhoneTodoUnitTests {
             assertNull(afterEarly.reminder?.lastFiredAt)
 
             // 2. Undo restores exact previous state
-            repo.restoreTodo(resEarly.previous)
+            assertTrue(repo.undoTodoToggle(resEarly))
             val afterUndo = repo.data.value.activeTodos().first { it.id == created.id }
             assertEquals(today9am, afterUndo.reminder?.nextAt)
 
